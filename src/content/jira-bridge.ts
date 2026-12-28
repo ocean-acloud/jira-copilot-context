@@ -904,9 +904,13 @@ async function fillCustomerReply(
   if (replyTab) {
     if (replyTab.getAttribute('aria-selected') !== 'true') {
       replyTab.click();
-      await waitMs(250);
+      await waitMs(350);
     }
     tabSelected = replyTab.getAttribute('aria-selected') === 'true';
+    editor = findCommentEditor(container);
+  }
+
+  if (editor && !editor.isConnected) {
     editor = findCommentEditor(container);
   }
 
@@ -922,12 +926,52 @@ async function fillCustomerReply(
 
   // Internal notes: paste clean formatted HTML directly without @mentioning customer
   if (!includeMention) {
+    const readEditorText = (el: HTMLElement) => (el.innerText || el.textContent || '').trim();
+    editor.click();
+    editor.focus();
     clearAndFocusEditor(editor);
-    await waitMs(80);
+    await waitMs(100);
     dispatchRichPaste(editor, payload.html, payload.plainText);
-    await waitMs(200);
-    const finalText = (editor.innerText || editor.textContent || '').trim();
-    const filled = finalText.length > 0;
+    await waitMs(250);
+
+    // Fallback 1: execCommand('insertHTML') if ProseMirror ignored synthetic paste after tab switch
+    if (readEditorText(editor).length === 0) {
+      editor.focus();
+      try {
+        document.execCommand('insertHTML', false, payload.html);
+      } catch {
+        // ignore
+      }
+      editor.dispatchEvent(
+        new InputEvent('input', {
+          bubbles: true,
+          cancelable: true,
+          inputType: 'insertFromPaste',
+        })
+      );
+      await waitMs(150);
+    }
+
+    // Fallback 2: plain text insertText if insertHTML was rejected
+    if (readEditorText(editor).length === 0) {
+      editor.focus();
+      try {
+        document.execCommand('insertText', false, payload.plainText);
+      } catch {
+        // ignore
+      }
+      editor.dispatchEvent(
+        new InputEvent('input', {
+          bubbles: true,
+          cancelable: true,
+          inputType: 'insertText',
+          data: payload.plainText,
+        })
+      );
+      await waitMs(150);
+    }
+
+    const filled = readEditorText(editor).length > 0;
     return {
       ok: filled,
       tabSelected,

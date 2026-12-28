@@ -442,7 +442,7 @@ function tableToMarkdown(table: HTMLTableElement): string {
   return `\n${[header, sep, ...body].join('\n')}\n\n`;
 }
 
-function nodeToMarkdown(node: Node): string {
+function nodeToMarkdown(node: Node, isRoot = false): string {
   if (node.nodeType === Node.TEXT_NODE) {
     return node.nodeValue ?? '';
   }
@@ -455,10 +455,12 @@ function nodeToMarkdown(node: Node): string {
     return '';
   }
 
-  // Skip visually hidden / screen-reader-only helper nodes (e.g. "Copilot said:")
+  // Skip visually hidden / screen-reader-only helper nodes (e.g. "Copilot said:"),
+  // but never skip the message root itself if Work IQ places role="status" on it while streaming.
   if (
-    el.getAttribute('aria-hidden') === 'true' ||
-    el.getAttribute('role') === 'status'
+    !isRoot &&
+    (el.getAttribute('aria-hidden') === 'true' ||
+      el.getAttribute('role') === 'status')
   ) {
     return '';
   }
@@ -491,7 +493,7 @@ function nodeToMarkdown(node: Node): string {
   if (tag === 'br') return '\n';
   if (tag === 'hr') return '\n---\n\n';
 
-  const inner = Array.from(el.childNodes).map(nodeToMarkdown).join('');
+  const inner = Array.from(el.childNodes).map((child) => nodeToMarkdown(child)).join('');
 
   switch (tag) {
     case 'h1':
@@ -551,7 +553,7 @@ function nodeToMarkdown(node: Node): string {
 }
 
 function domToMarkdown(root: Element): string {
-  const md = nodeToMarkdown(root)
+  const md = nodeToMarkdown(root, true)
     .replace(/\r\n/g, '\n')
     .replace(/[ \t]+\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
@@ -607,9 +609,15 @@ function readAssistantMessagesWithMeta(submittedPrompt?: string): {
     }
   }
 
+  // Exclude user messages first, then drop nested descendant matches so selectors like
+  // [data-testid*="copilot-message" i] return 1 rich outer element per turn instead of duplicates.
+  const candidateNodes = nodes.filter((el) => !isUserMessageNode(el));
+  const topLevelNodes = candidateNodes.filter(
+    (el) => !candidateNodes.some((other) => other !== el && other.contains(el))
+  );
+
   const texts: string[] = [];
-  for (const node of nodes) {
-    if (isUserMessageNode(node)) continue;
+  for (const node of topLevelNodes) {
     const trimmed = domToMarkdown(node);
     if (!trimmed) continue;
     if (normPrompt && normalizeCompare(trimmed) === normPrompt) continue;
