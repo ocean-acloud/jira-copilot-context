@@ -767,17 +767,21 @@ function waitMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function findCustomerReplyTab(container: Element): HTMLElement | null {
-  const byId = container.querySelector('#comment-editor-container-tabs-1');
+function findCommentTab(container: Element, tabIndex: 0 | 1): HTMLElement | null {
+  const id = tabIndex === 0 ? '#comment-editor-container-tabs-0' : '#comment-editor-container-tabs-1';
+  const byId = container.querySelector(id);
   if (byId instanceof HTMLElement) return byId;
 
+  const pos = tabIndex === 0 ? '1' : '2';
   const byPos = container.querySelector(
-    '[role="tablist"] [role="tab"][aria-posinset="2"]'
+    `[role="tablist"] [role="tab"][aria-posinset="${pos}"]`
   );
   if (byPos instanceof HTMLElement) return byPos;
 
   const tabs = container.querySelectorAll('[role="tablist"] [role="tab"]');
-  if (tabs.length >= 2 && tabs[1] instanceof HTMLElement) return tabs[1];
+  if (tabs.length > tabIndex && tabs[tabIndex] instanceof HTMLElement) {
+    return tabs[tabIndex] as HTMLElement;
+  }
 
   return null;
 }
@@ -862,8 +866,10 @@ async function fillCustomerReply(
     // ignore
   }
 
-  // 1. Open editor & select "Reply to customer" tab (structural selector only)
-  let replyTab = findCustomerReplyTab(container);
+  // 1. Open editor & select target tab (tabIndex 0 = Add internal note, 1 = Reply to customer)
+  const targetTabIndex: 0 | 1 = payload.tabIndex ?? 1;
+  const includeMention = payload.includeMention ?? true;
+  let replyTab = findCommentTab(container, targetTabIndex);
   let editor = findCommentEditor(container);
 
   if (!replyTab && !editor) {
@@ -886,7 +892,7 @@ async function fillCustomerReply(
   const openDeadline = Date.now() + 3000;
   while (Date.now() < openDeadline && (!replyTab || !editor)) {
     await waitMs(150);
-    replyTab = findCustomerReplyTab(container);
+    replyTab = findCommentTab(container, targetTabIndex);
     if (replyTab && replyTab.getAttribute('aria-selected') !== 'true') {
       replyTab.click();
       await waitMs(250);
@@ -911,6 +917,23 @@ async function fillCustomerReply(
       mentionInserted: false,
       filled: false,
       error: 'Could not open Jira ProseMirror editor (#ak-editor-textarea).',
+    };
+  }
+
+  // Internal notes: paste clean formatted HTML directly without @mentioning customer
+  if (!includeMention) {
+    clearAndFocusEditor(editor);
+    await waitMs(80);
+    dispatchRichPaste(editor, payload.html, payload.plainText);
+    await waitMs(200);
+    const finalText = (editor.innerText || editor.textContent || '').trim();
+    const filled = finalText.length > 0;
+    return {
+      ok: filled,
+      tabSelected,
+      mentionInserted: false,
+      filled,
+      error: filled ? undefined : 'Editor did not accept the formatted internal note.',
     };
   }
 

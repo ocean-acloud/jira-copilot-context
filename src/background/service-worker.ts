@@ -2,6 +2,7 @@ import {
   cleanCopilotResponseText,
   extractJiraIssueKey,
   extractMediaFileUuid,
+  markdownToProseMirrorHtml,
   parseStructuredEmailResponse,
 } from '../shared/context-formatter';
 import {
@@ -12,6 +13,7 @@ import {
 } from '../shared/email-templates';
 import {
   buildFollowUpPrompt,
+  buildInternalNotePrompt,
   buildPromptForMyTickets,
   buildPromptForPreset,
 } from '../shared/presets';
@@ -990,6 +992,7 @@ async function handleRunPreset(
 
   const isMyTickets = message.presetId === 'my-tickets';
   const isEmailTemplate = message.presetId === 'fill-template-email';
+  const isInternalNote = message.presetId === 'internal-note';
   const selectedTemplate = isEmailTemplate
     ? getEmailTemplate(message.templateId)
     : null;
@@ -1095,7 +1098,20 @@ async function handleRunPreset(
     let images: TicketImagePayload[] = [];
     let emailContext: JiraTicketContext | null = null;
 
-    if (isEmailTemplate && selectedTemplate) {
+    if (isInternalNote) {
+      if (isFollowUp) {
+        prompt = buildInternalNotePrompt(null, settings, true, message.customQuestion);
+      } else {
+        const extracted = await performExtractContext(tab.id!, lockRes.signal);
+        images = extracted.images;
+        prompt = buildInternalNotePrompt(
+          extracted.context,
+          settings,
+          false,
+          message.customQuestion
+        );
+      }
+    } else if (isEmailTemplate && selectedTemplate) {
       // Dynamic AI Email Template: use lightweight meta on follow-up turns, full context + images on first turn
       if (isFollowUp) {
         emailContext = await performExtractMeta(tab.id!, lockRes.signal);
@@ -1309,6 +1325,33 @@ async function handleRunPreset(
           ? `Drafted & prefilled "${selectedTemplate.name}" (customer tagged).`
           : `Drafted & prefilled "${selectedTemplate.name}" in Reply to customer.`
         : `Draft ready (could not auto-fill: ${fillRes?.error ?? 'editor not found'}).`;
+    } else if (isInternalNote) {
+      const noteHtml = markdownToProseMirrorHtml(responseText);
+      await updateLock({
+        phase: 'filling_page',
+        statusMessage: 'Selecting Add internal note & prefilling...',
+      });
+
+      const fillRes = await sendMessageToTabReliable<JiraFillCustomerReplyResponse>(
+        tab.id!,
+        'jira-bridge.js',
+        {
+          type: 'JIRA_FILL_CUSTOMER_REPLY',
+          html: noteHtml,
+          plainText: responseText,
+          greetingPrefix: '',
+          bodyAfterMentionHtml: '',
+          bodyAfterMentionPlain: '',
+          tabIndex: 0,
+          includeMention: false,
+        },
+        lockRes.signal
+      );
+
+      addLog('jira', fillRes?.ok ? 'info' : 'error', 'JIRA_INTERNAL_NOTE_FILL_RESULT', fillRes);
+      emailStatusNote = fillRes?.ok
+        ? 'Drafted & prefilled internal note on Jira.'
+        : `Note ready (could not auto-fill: ${fillRes?.error ?? 'editor not found'}).`;
     }
 
     const result: JobResult = {

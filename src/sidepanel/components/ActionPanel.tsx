@@ -10,6 +10,7 @@ import {
   MessageSquareText,
   Send,
   Sparkles,
+  StickyNote,
   Zap,
 } from 'lucide-react';
 import { EMAIL_TEMPLATES, getEmailTemplate } from '../../shared/email-templates';
@@ -41,6 +42,7 @@ export function ActionPanel({
   const [selectedTemplateId, setSelectedTemplateId] =
     useState<EmailTemplateId>('first-response');
   const [includeProbing, setIncludeProbing] = useState(false);
+  const [internalNotes, setInternalNotes] = useState('');
   const [question, setQuestion] = useState('');
   const [myTicketsQuestion, setMyTicketsQuestion] = useState('');
   const lastClearedJobIdRef = useRef<string | null>(lastResult?.jobId ?? null);
@@ -50,6 +52,8 @@ export function ActionPanel({
     lastClearedJobIdRef.current = lastResult.jobId;
     if (lastResult.feature === 'ask-question') {
       setQuestion('');
+    } else if (lastResult.feature === 'internal-note') {
+      setInternalNotes('');
     } else if (lastResult.feature === 'my-tickets') {
       setMyTicketsQuestion('');
     }
@@ -73,6 +77,11 @@ export function ActionPanel({
     );
   };
 
+  const handleSubmitInternalNote = () => {
+    if (ticketBlocked) return;
+    onRunPreset('internal-note', internalNotes.trim() || undefined);
+  };
+
   const handleSubmitQuestion = () => {
     if (ticketBlocked || !question.trim()) return;
     onRunPreset('ask-question', question.trim());
@@ -94,20 +103,28 @@ export function ActionPanel({
       >
         <Tabs.List
           aria-label="Actions"
-          className="grid grid-cols-3 rounded-t-xl border-b border-slate-200 bg-slate-50/80 p-1 dark:border-slate-800 dark:bg-slate-950/60"
+          className="grid grid-cols-4 rounded-t-xl border-b border-slate-200 bg-slate-50/80 p-1 dark:border-slate-800 dark:bg-slate-950/60"
         >
           <Tabs.Trigger
             value="fill-template-email"
             disabled={isLocked}
-            className="inline-flex items-center justify-center gap-1 rounded-lg px-1.5 py-1.5 text-[11px] font-medium text-slate-600 transition data-[state=active]:bg-white data-[state=active]:text-blue-700 data-[state=active]:shadow-xs disabled:opacity-50 dark:text-slate-400 dark:data-[state=active]:bg-slate-800 dark:data-[state=active]:text-blue-400"
+            className="inline-flex items-center justify-center gap-1 rounded-lg px-1 py-1.5 text-[11px] font-medium text-slate-600 transition data-[state=active]:bg-white data-[state=active]:text-blue-700 data-[state=active]:shadow-xs disabled:opacity-50 dark:text-slate-400 dark:data-[state=active]:bg-slate-800 dark:data-[state=active]:text-blue-400"
           >
             <Mail className="h-3.5 w-3.5 shrink-0" />
             <span className="truncate">Email</span>
           </Tabs.Trigger>
           <Tabs.Trigger
+            value="internal-note"
+            disabled={isLocked}
+            className="inline-flex items-center justify-center gap-1 rounded-lg px-1 py-1.5 text-[11px] font-medium text-slate-600 transition data-[state=active]:bg-white data-[state=active]:text-blue-700 data-[state=active]:shadow-xs disabled:opacity-50 dark:text-slate-400 dark:data-[state=active]:bg-slate-800 dark:data-[state=active]:text-blue-400"
+          >
+            <StickyNote className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">Note</span>
+          </Tabs.Trigger>
+          <Tabs.Trigger
             value="ask-question"
             disabled={isLocked}
-            className="inline-flex items-center justify-center gap-1 rounded-lg px-1.5 py-1.5 text-[11px] font-medium text-slate-600 transition data-[state=active]:bg-white data-[state=active]:text-blue-700 data-[state=active]:shadow-xs disabled:opacity-50 dark:text-slate-400 dark:data-[state=active]:bg-slate-800 dark:data-[state=active]:text-blue-400"
+            className="inline-flex items-center justify-center gap-1 rounded-lg px-1 py-1.5 text-[11px] font-medium text-slate-600 transition data-[state=active]:bg-white data-[state=active]:text-blue-700 data-[state=active]:shadow-xs disabled:opacity-50 dark:text-slate-400 dark:data-[state=active]:bg-slate-800 dark:data-[state=active]:text-blue-400"
           >
             <MessageSquareText className="h-3.5 w-3.5 shrink-0" />
             <span className="truncate">Ticket</span>
@@ -115,10 +132,10 @@ export function ActionPanel({
           <Tabs.Trigger
             value="my-tickets"
             disabled={isLocked}
-            className="inline-flex items-center justify-center gap-1 rounded-lg px-1.5 py-1.5 text-[11px] font-medium text-slate-600 transition data-[state=active]:bg-white data-[state=active]:text-blue-700 data-[state=active]:shadow-xs disabled:opacity-50 dark:text-slate-400 dark:data-[state=active]:bg-slate-800 dark:data-[state=active]:text-blue-400"
+            className="inline-flex items-center justify-center gap-1 rounded-lg px-1 py-1.5 text-[11px] font-medium text-slate-600 transition data-[state=active]:bg-white data-[state=active]:text-blue-700 data-[state=active]:shadow-xs disabled:opacity-50 dark:text-slate-400 dark:data-[state=active]:bg-slate-800 dark:data-[state=active]:text-blue-400"
           >
             <Briefcase className="h-3.5 w-3.5 shrink-0" />
-            <span className="truncate">My Tickets</span>
+            <span className="truncate">Mine</span>
           </Tabs.Trigger>
         </Tabs.List>
 
@@ -220,6 +237,45 @@ export function ActionPanel({
                 <>
                   <Zap className="h-3.5 w-3.5" />
                   Fill Reply on Jira
+                </>
+              )}
+            </button>
+          </Tabs.Content>
+
+          <Tabs.Content value="internal-note" className="space-y-2.5 outline-none">
+            <p className="text-[11px] leading-snug text-slate-600 dark:text-slate-400">
+              Drafts a structured engineering note and prefills Jira&apos;s &ldquo;Add internal note&rdquo; tab (never saves).
+            </p>
+            <textarea
+              rows={3}
+              value={internalNotes}
+              disabled={ticketBlocked}
+              onChange={(e) => setInternalNotes(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  handleSubmitInternalNote();
+                }
+              }}
+              placeholder="Optional: extra findings or handoff notes... (Enter to send, Shift+Enter for new line)"
+              className="w-full resize-y rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 disabled:bg-slate-100 disabled:text-slate-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:disabled:bg-slate-800/60 dark:disabled:text-slate-500"
+            />
+            <button
+              type="button"
+              onClick={handleSubmitInternalNote}
+              disabled={ticketBlocked}
+              aria-busy={isLocked}
+              className="flex w-full items-center justify-center gap-2 rounded-lg bg-blue-600 px-3 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-500/40 disabled:bg-slate-300 disabled:text-slate-500 dark:bg-blue-600 dark:hover:bg-blue-500 dark:disabled:bg-slate-800 dark:disabled:text-slate-500"
+            >
+              {isLocked ? (
+                <>
+                  <Lock className="h-3.5 w-3.5" />
+                  Processing...
+                </>
+              ) : (
+                <>
+                  <StickyNote className="h-3.5 w-3.5" />
+                  Generate &amp; Fill Note
                 </>
               )}
             </button>

@@ -36,6 +36,12 @@ export const PRESETS: PresetDefinition[] = [
     ],
   },
   {
+    id: 'internal-note',
+    label: 'Internal Note',
+    shortDescription:
+      'Generate a structured engineering internal note and prefill Jira\'s "Add internal note" box (never saves).',
+  },
+  {
     id: 'my-tickets',
     label: 'My Tickets',
     shortDescription:
@@ -161,5 +167,57 @@ export function buildFollowUpPrompt(
     `Based on the context already shared in this chat for ${scopeLabel}, answer in clean Markdown:`,
     '',
     question,
+  ].join('\n');
+}
+
+/**
+ * Prompt builder for generating a concise, structured engineering Internal Note
+ * for Jira Service Management's "Add internal note" tab.
+ */
+export function buildInternalNotePrompt(
+  context: JiraTicketContext | null,
+  settings: ExtensionSettings,
+  isFollowUp: boolean,
+  extraNotes?: string
+): string {
+  const instructions = [
+    'Write a concise, factual **Internal Note** for support engineers (NOT customer-facing).',
+    'Do NOT include customer greetings, apologies, or signatures.',
+    'Format in clean Markdown using these exact sections (skip a section only if completely empty):',
+    '### Summary',
+    '### Key Findings',
+    '### Actions Taken',
+    '### Next Steps',
+    ...(extraNotes?.trim()
+      ? ['', '### Additional Engineer Notes to Include', extraNotes.trim()]
+      : []),
+  ].join('\n');
+
+  if (isFollowUp || !context) {
+    return [
+      'Using the ticket context and images already shared in this chat:',
+      '',
+      instructions,
+    ].join('\n');
+  }
+
+  const formattedContext = formatTicketContextForPrompt(context, {
+    includeRawHttp: settings.includeRawHttp,
+    maxChars: settings.maxContextChars,
+  });
+
+  const imageInstruction =
+    context.images.length > 0
+      ? `There are ${context.images.length} attached ticket image(s). Inspect every attached image carefully for technical details, error codes, or IDs.`
+      : 'No images were found on this ticket.';
+
+  return [
+    'You are an internal support engineering assistant.',
+    imageInstruction,
+    '',
+    instructions,
+    '',
+    '---',
+    formattedContext,
   ].join('\n');
 }

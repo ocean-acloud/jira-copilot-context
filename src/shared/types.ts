@@ -14,11 +14,16 @@ export type ProcessPhase =
 export type FeatureId =
   | 'extract-context'
   | 'fill-template-email'
+  | 'internal-note'
   | 'ask-question'
   | 'my-tickets'
   | 'fill-page';
 
-export type PresetId = 'fill-template-email' | 'ask-question' | 'my-tickets';
+export type PresetId =
+  | 'fill-template-email'
+  | 'internal-note'
+  | 'ask-question'
+  | 'my-tickets';
 
 export type EmailTemplateId =
   | 'first-response'
@@ -260,6 +265,8 @@ export type BackgroundToJiraMessage =
       bodyAfterMentionHtml: string;
       bodyAfterMentionPlain: string;
       reporter?: JiraUserInfo;
+      tabIndex?: 0 | 1;
+      includeMention?: boolean;
     };
 
 export interface JiraFillCustomerReplyResponse {

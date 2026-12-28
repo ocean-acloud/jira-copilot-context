@@ -13,6 +13,7 @@ interface LockStatusBarProps {
 const FEATURE_LABELS: Record<FeatureId, string> = {
   'extract-context': 'Capturing Context',
   'fill-template-email': 'Generating Template Email',
+  'internal-note': 'Generating Internal Note',
   'ask-question': 'Asking Copilot',
   'my-tickets': 'Asking Across My Tickets',
   'fill-page': 'Filling Page Elements',

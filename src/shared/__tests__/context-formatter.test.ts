@@ -8,10 +8,11 @@ import {
   formatTicketContextForPrompt,
   isRelevantJiraHttpUrl,
   isTicketContentImageUrl,
+  markdownToProseMirrorHtml,
   parseStructuredEmailResponse,
   preferMediaUrl,
 } from '../context-formatter';
-import { buildFollowUpPrompt } from '../presets';
+import { buildFollowUpPrompt, buildInternalNotePrompt } from '../presets';
 import { DEFAULT_SETTINGS } from '../storage';
 import type { JiraTicketContext, MyTicketsContext } from '../types';
 
@@ -309,5 +310,45 @@ describe('buildFollowUpPrompt', () => {
     expect(email).toContain('```json');
     expect(email).toContain('"subject"');
     expect(email).toContain('"body"');
+  });
+});
+
+describe('markdownToProseMirrorHtml & buildInternalNotePrompt', () => {
+  it('converts headings, bold, inline code, bullet lists, and numbered lists to HTML', () => {
+    const md = [
+      '### Key Findings',
+      'User hit **Error 67** on `\\\\server\\share`.',
+      '- Checked VPN',
+      '- Tested DNS',
+      '1. Escalate to L2',
+      '2. Verify on-site',
+    ].join('\n');
+
+    const html = markdownToProseMirrorHtml(md);
+    expect(html).toContain('<p><strong>Key Findings</strong></p>');
+    expect(html).toContain('<strong>Error 67</strong>');
+    expect(html).toContain('<code>\\\\server\\share</code>');
+    expect(html).toContain('<ul><li><p>Checked VPN</p></li><li><p>Tested DNS</p></li></ul>');
+    expect(html).toContain('<ol><li><p>Escalate to L2</p></li><li><p>Verify on-site</p></li></ol>');
+  });
+
+  it('builds full and follow-up internal note prompts with optional engineer notes', () => {
+    const ctx: JiraTicketContext = {
+      issueKey: 'OIT-1835',
+      pageUrl: 'https://acloud-asia.atlassian.net/browse/OIT-1835',
+      pageTitle: 'OIT-1835',
+      capturedAt: Date.now(),
+      httpResponses: [],
+      images: [],
+    };
+    const full = buildInternalNotePrompt(ctx, DEFAULT_SETTINGS, false, 'Hand over to Andy');
+    expect(full).toContain('OIT-1835');
+    expect(full).toContain('### Summary');
+    expect(full).toContain('Hand over to Andy');
+
+    const followUp = buildInternalNotePrompt(null, DEFAULT_SETTINGS, true, 'Keep brief');
+    expect(followUp).toContain('already shared');
+    expect(followUp).toContain('Keep brief');
+    expect(followUp).not.toContain('## Jira Ticket Context');
   });
 });

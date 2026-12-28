@@ -718,3 +718,93 @@ export function formatMyTicketsContextForPrompt(
 
   return lines.join('\n');
 }
+
+function escapeHtmlAttr(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function renderInlineMarkdown(text: string): string {
+  let out = escapeHtmlAttr(text);
+  // Inline code first so asterisks inside code aren't treated as emphasis
+  const codeTokens: string[] = [];
+  out = out.replace(/`([^`]+)`/g, (_m, code: string) => {
+    const idx = codeTokens.length;
+    codeTokens.push(`<code>${code}</code>`);
+    return `\u0000CODE${idx}\u0000`;
+  });
+  out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  out = out.replace(/\*([^*]+)\*/g, '<em>$1</em>');
+  out = out.replace(/\u0000CODE(\d+)\u0000/g, (_m, idx: string) => codeTokens[Number(idx)] ?? '');
+  return out;
+}
+
+/**
+ * Converts clean Markdown (headings, paragraphs, bold/italic, inline code,
+ * bullet & numbered lists) into Atlassian ProseMirror-friendly HTML for paste.
+ */
+export function markdownToProseMirrorHtml(markdown: string): string {
+  const cleaned = cleanCopilotResponseText(markdown);
+  if (!cleaned) return '';
+
+  const lines = cleaned.split('\n');
+  const html: string[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i].trim();
+    if (!line) {
+      i++;
+      continue;
+    }
+
+    const headingMatch = line.match(/^#{1,6}\s+(.*)$/);
+    if (headingMatch) {
+      html.push(`<p><strong>${renderInlineMarkdown(headingMatch[1].trim())}</strong></p>`);
+      i++;
+      continue;
+    }
+
+    if (/^[-*•]\s+/.test(line)) {
+      const items: string[] = [];
+      while (i < lines.length && /^[-*•]\s+/.test(lines[i].trim())) {
+        const itemText = lines[i].trim().replace(/^[-*•]\s+/, '');
+        items.push(`<li><p>${renderInlineMarkdown(itemText)}</p></li>`);
+        i++;
+      }
+      html.push(`<ul>${items.join('')}</ul>`);
+      continue;
+    }
+
+    if (/^\d+\.\s+/.test(line)) {
+      const items: string[] = [];
+      while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
+        const itemText = lines[i].trim().replace(/^\d+\.\s+/, '');
+        items.push(`<li><p>${renderInlineMarkdown(itemText)}</p></li>`);
+        i++;
+      }
+      html.push(`<ol>${items.join('')}</ol>`);
+      continue;
+    }
+
+    const paraLines: string[] = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() !== '' &&
+      !/^#{1,6}\s+/.test(lines[i].trim()) &&
+      !/^[-*•]\s+/.test(lines[i].trim()) &&
+      !/^\d+\.\s+/.test(lines[i].trim())
+    ) {
+      paraLines.push(renderInlineMarkdown(lines[i].trim()));
+      i++;
+    }
+    if (paraLines.length > 0) {
+      html.push(`<p>${paraLines.join('<br>')}</p>`);
+    }
+  }
+
+  return html.join('');
+}

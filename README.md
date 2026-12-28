@@ -20,6 +20,9 @@ Lightweight Chrome/Edge **Manifest V3** Side Panel extension built with **React,
   - **CX Confirmed Closure** (AI)
   - **Wrong Ticket Reopen - Process Email** (Instant — no Copilot needed)
   - Automatically tags the customer (`@mention`) via native Atlaskit mention HTML paste with interactive `@email` picker fallback.
+- **Internal Note Generator (`Note` tab)**
+  - Drafts a structured engineering note (**Summary**, **Key Findings**, **Actions Taken**, **Next Steps**) using full ticket context + images (or reusing the existing chat on follow-ups), with optional extra engineer notes.
+  - Automatically selects Jira's **Add internal note** tab (`#comment-editor-container-tabs-0`) and prefills formatted HTML into `#ak-editor-textarea` (**never clicks Save**).
 - **My Tickets**
   - Fetches all tickets assigned to you (`assignee = currentUser() ORDER BY updated DESC`, paginated via `/rest/api/3/search/jql` with legacy fallback) from any `*.atlassian.net` tab.
 - **Clean, Locked Side Panel UI**
