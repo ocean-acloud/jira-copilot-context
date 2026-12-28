@@ -1,6 +1,6 @@
 import { Suspense, lazy, useState } from 'react';
-import { Loader2 } from 'lucide-react';
 import { useExtensionState } from './useExtensionState';
+import { Spinner } from './components/Spinner';
 import { useTheme } from './useTheme';
 import { Header } from './components/Header';
 import { CopilotStatusBar } from './components/CopilotStatusBar';
@@ -54,7 +54,7 @@ export function App() {
   if (loading) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-slate-50 p-4 text-slate-600 dark:bg-slate-950 dark:text-slate-300">
-        <Loader2 className="mr-2 h-4 w-4 animate-spin text-blue-600 dark:text-blue-400" />
+        <Spinner className="mr-2 h-4 w-4 text-blue-600 dark:text-blue-400" />
         <span className="text-xs font-medium">Loading...</span>
       </div>
     );

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
-import { AlertCircle, CheckCircle2, ExternalLink, Loader2, Lock, X } from 'lucide-react';
+import { AlertCircle, CheckCircle2, ExternalLink, Lock, X } from 'lucide-react';
+import { Spinner } from './Spinner';
 import type { FeatureId, LockState } from '../../shared/types';
 
 interface LockStatusBarProps {
@@ -52,7 +53,7 @@ export function LockStatusBar({
       >
         <div className="flex items-start justify-between gap-2">
           <div className="flex min-w-0 items-start gap-2">
-            <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-amber-600 dark:text-amber-400" />
+            <Spinner className="mt-0.5 h-4 w-4 text-amber-600 dark:text-amber-400" />
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="text-xs font-semibold text-amber-900 dark:text-amber-200">

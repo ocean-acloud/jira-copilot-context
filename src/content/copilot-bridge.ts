@@ -495,6 +495,14 @@ function nodeToMarkdown(node: Node, isRoot = false): string {
 
   const inner = Array.from(el.childNodes).map((child) => nodeToMarkdown(child)).join('');
 
+  // Support ARIA headings (e.g. Fluent UI / Work IQ heading divs)
+  if (!/^h[1-6]$/.test(tag) && el.getAttribute('role') === 'heading') {
+    const rawLevel = Number.parseInt(el.getAttribute('aria-level') ?? '', 10);
+    const level = Number.isFinite(rawLevel) ? Math.min(6, Math.max(1, rawLevel)) : 3;
+    const trimmed = inner.trim();
+    return trimmed ? `\n${'#'.repeat(level)} ${trimmed}\n\n` : '';
+  }
+
   switch (tag) {
     case 'h1':
       return `\n# ${inner.trim()}\n\n`;

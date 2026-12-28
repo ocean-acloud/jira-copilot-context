@@ -729,13 +729,17 @@ function escapeHtmlAttr(text: string): string {
 
 function renderInlineMarkdown(text: string): string {
   let out = escapeHtmlAttr(text);
-  // Inline code first so asterisks inside code aren't treated as emphasis
+  // Inline code first so asterisks/brackets inside code aren't treated as markup
   const codeTokens: string[] = [];
   out = out.replace(/`([^`]+)`/g, (_m, code: string) => {
     const idx = codeTokens.length;
     codeTokens.push(`<code>${code}</code>`);
     return `\u0000CODE${idx}\u0000`;
   });
+  out = out.replace(
+    /\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g,
+    (_m, label: string, url: string) => `<a href="${url}">${label}</a>`
+  );
   out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
   out = out.replace(/\*([^*]+)\*/g, '<em>$1</em>');
   out = out.replace(/\u0000CODE(\d+)\u0000/g, (_m, idx: string) => codeTokens[Number(idx)] ?? '');
@@ -743,8 +747,9 @@ function renderInlineMarkdown(text: string): string {
 }
 
 /**
- * Converts clean Markdown (headings, paragraphs, bold/italic, inline code,
- * bullet & numbered lists) into Atlassian ProseMirror-friendly HTML for paste.
+ * Converts clean Markdown (headings, paragraphs, bold/italic, links, inline code,
+ * fenced code blocks, blockquotes, horizontal rules, bullet & numbered lists)
+ * into Atlassian ProseMirror-friendly HTML for paste.
  */
 export function markdownToProseMirrorHtml(markdown: string): string {
   const cleaned = cleanCopilotResponseText(markdown);
@@ -755,16 +760,51 @@ export function markdownToProseMirrorHtml(markdown: string): string {
   let i = 0;
 
   while (i < lines.length) {
-    const line = lines[i].trim();
+    const rawLine = lines[i];
+    const line = rawLine.trim();
     if (!line) {
       i++;
       continue;
     }
 
-    const headingMatch = line.match(/^#{1,6}\s+(.*)$/);
-    if (headingMatch) {
-      html.push(`<p><strong>${renderInlineMarkdown(headingMatch[1].trim())}</strong></p>`);
+    // Fenced code blocks
+    const fenceMatch = line.match(/^```([\w-]*)\s*$/);
+    if (fenceMatch) {
+      const codeLines: string[] = [];
       i++;
+      while (i < lines.length && !lines[i].trim().startsWith('```')) {
+        codeLines.push(lines[i]);
+        i++;
+      }
+      if (i < lines.length) i++;
+      html.push(`<pre><code>${escapeHtmlAttr(codeLines.join('\n'))}</code></pre>`);
+      continue;
+    }
+
+    // Horizontal rules
+    if (/^(?:---+|\*\*\*+)$/.test(line)) {
+      html.push('<hr>');
+      i++;
+      continue;
+    }
+
+    // Headings (clamped to h1..h4 for ProseMirror compatibility)
+    const headingMatch = line.match(/^(#{1,6})\s+(.*)$/);
+    if (headingMatch) {
+      const level = Math.min(headingMatch[1].length, 4);
+      html.push(`<h${level}>${renderInlineMarkdown(headingMatch[2].trim())}</h${level}>`);
+      i++;
+      continue;
+    }
+
+    // Blockquotes
+    if (/^>\s?/.test(line)) {
+      const quoteLines: string[] = [];
+      while (i < lines.length && /^>\s?/.test(lines[i].trim())) {
+        quoteLines.push(renderInlineMarkdown(lines[i].trim().replace(/^>\s?/, '')));
+        i++;
+      }
+      html.push(`<blockquote><p>${quoteLines.join('<br>')}</p></blockquote>`);
       continue;
     }
 
@@ -794,7 +834,10 @@ export function markdownToProseMirrorHtml(markdown: string): string {
     while (
       i < lines.length &&
       lines[i].trim() !== '' &&
+      !/^```/.test(lines[i].trim()) &&
+      !/^(?:---+|\*\*\*+)$/.test(lines[i].trim()) &&
       !/^#{1,6}\s+/.test(lines[i].trim()) &&
+      !/^>\s?/.test(lines[i].trim()) &&
       !/^[-*•]\s+/.test(lines[i].trim()) &&
       !/^\d+\.\s+/.test(lines[i].trim())
     ) {

@@ -1,4 +1,5 @@
-import { Loader2, Plus, RefreshCw } from 'lucide-react';
+import { Plus, RefreshCw } from 'lucide-react';
+import { Spinner } from './Spinner';
 import type { CopilotStatus } from '../../shared/types';
 
 interface CopilotStatusBarProps {
@@ -57,7 +58,7 @@ export function CopilotStatusBar({
     >
       <div className="flex min-w-0 items-center gap-1.5">
         {status.state === 'checking' || status.state === 'loading' ? (
-          <Loader2 className="h-3 w-3 shrink-0 animate-spin text-blue-600 dark:text-blue-400" />
+          <Spinner className="h-3 w-3 text-blue-600 dark:text-blue-400" />
         ) : (
           <span className={`h-2 w-2 shrink-0 rounded-full ${dotClass}`} />
         )}

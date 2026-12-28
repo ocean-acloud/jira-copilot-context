@@ -25,10 +25,30 @@
       sans-serif;
   }
 
+  /* Consistent pointer cursors for all interactive elements */
+  a[href],
+  button:not(:disabled),
+  select:not(:disabled),
+  summary,
+  label[for],
+  [role="button"]:not([aria-disabled="true"]),
+  [role="tab"]:not(:disabled):not([aria-disabled="true"]),
+  [role="switch"]:not(:disabled):not([aria-disabled="true"]),
+  [role="combobox"]:not(:disabled):not([aria-disabled="true"]),
+  [role="option"]:not([aria-disabled="true"]),
+  [role="menuitem"]:not([aria-disabled="true"]) {
+    cursor: pointer;
+  }
+
   /* Respect lock states consistently across keyboard and pointer interactions */
   button:disabled,
   textarea:disabled,
-  input:disabled {
+  input:disabled,
+  select:disabled,
+  [role="tab"]:disabled,
+  [role="switch"]:disabled,
+  [role="combobox"]:disabled,
+  [aria-disabled="true"] {
     cursor: not-allowed;
   }
 }

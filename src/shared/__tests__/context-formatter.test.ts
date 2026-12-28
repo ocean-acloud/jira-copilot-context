@@ -314,10 +314,15 @@ describe('buildFollowUpPrompt', () => {
 });
 
 describe('markdownToProseMirrorHtml & buildInternalNotePrompt', () => {
-  it('converts headings, bold, inline code, bullet lists, and numbered lists to HTML', () => {
+  it('converts headings, bold, italic, links, inline code, code blocks, quotes, rules, and lists to HTML', () => {
     const md = [
       '### Key Findings',
-      'User hit **Error 67** on `\\\\server\\share`.',
+      'User hit **Error 67** (*intermittent*) on `\\\\server\\share`. See [KB](https://example.com/kb).',
+      '> Confirmed on VPN only.',
+      '---',
+      '```txt',
+      'net use Z: \\\\server\\share',
+      '```',
       '- Checked VPN',
       '- Tested DNS',
       '1. Escalate to L2',
@@ -325,9 +330,14 @@ describe('markdownToProseMirrorHtml & buildInternalNotePrompt', () => {
     ].join('\n');
 
     const html = markdownToProseMirrorHtml(md);
-    expect(html).toContain('<p><strong>Key Findings</strong></p>');
+    expect(html).toContain('<h3>Key Findings</h3>');
     expect(html).toContain('<strong>Error 67</strong>');
+    expect(html).toContain('<em>intermittent</em>');
     expect(html).toContain('<code>\\\\server\\share</code>');
+    expect(html).toContain('<a href="https://example.com/kb">KB</a>');
+    expect(html).toContain('<blockquote><p>Confirmed on VPN only.</p></blockquote>');
+    expect(html).toContain('<hr>');
+    expect(html).toContain('<pre><code>net use Z: \\\\server\\share</code></pre>');
     expect(html).toContain('<ul><li><p>Checked VPN</p></li><li><p>Tested DNS</p></li></ul>');
     expect(html).toContain('<ol><li><p>Escalate to L2</p></li><li><p>Verify on-site</p></li></ol>');
   });

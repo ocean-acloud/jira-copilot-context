@@ -829,6 +829,39 @@ function dispatchRichPaste(editor: HTMLElement, html: string, plainText: string)
   }
 }
 
+function readEditorUserText(editor: HTMLElement): string {
+  const clone = editor.cloneNode(true) as HTMLElement;
+  const placeholders = clone.querySelectorAll(
+    '.placeholder-decoration, [data-testid="placeholder-test-id"]'
+  );
+  for (const ph of placeholders) {
+    ph.remove();
+  }
+  return (clone.innerText || clone.textContent || '').trim();
+}
+
+function selectAllInEditor(editor: HTMLElement): void {
+  editor.focus();
+  const selection = window.getSelection();
+  if (!selection) return;
+  const range = document.createRange();
+  range.selectNodeContents(editor);
+  selection.removeAllRanges();
+  selection.addRange(range);
+}
+
+function placeCaretAtStart(editor: HTMLElement): void {
+  editor.focus();
+  const selection = window.getSelection();
+  if (!selection) return;
+  const target = editor.querySelector('p') ?? editor;
+  const range = document.createRange();
+  range.selectNodeContents(target);
+  range.collapse(true);
+  selection.removeAllRanges();
+  selection.addRange(range);
+}
+
 function placeCaretAtEnd(editor: HTMLElement): void {
   editor.focus();
   const selection = window.getSelection();
@@ -926,16 +959,57 @@ async function fillCustomerReply(
 
   // Internal notes: paste clean formatted HTML directly without @mentioning customer
   if (!includeMention) {
-    const readEditorText = (el: HTMLElement) => (el.innerText || el.textContent || '').trim();
+    if (!editor.isConnected) {
+      editor = findCommentEditor(container);
+    }
+    if (!editor) {
+      return {
+        ok: false,
+        tabSelected,
+        mentionInserted: false,
+        filled: false,
+        error: 'Could not find connected Jira ProseMirror editor (#ak-editor-textarea).',
+      };
+    }
+
     editor.click();
     editor.focus();
-    clearAndFocusEditor(editor);
-    await waitMs(100);
+    // Avoid execCommand('delete') on an empty placeholder editor, which can detach ProseMirror selection
+    if (readEditorUserText(editor).length > 0) {
+      clearAndFocusEditor(editor);
+    } else {
+      placeCaretAtStart(editor);
+    }
+    await waitMs(120);
+
+    // Attempt 1: direct rich HTML paste
     dispatchRichPaste(editor, payload.html, payload.plainText);
     await waitMs(250);
 
-    // Fallback 1: execCommand('insertHTML') if ProseMirror ignored synthetic paste after tab switch
-    if (readEditorText(editor).length === 0) {
+    // Attempt 2: wake ProseMirror with a space + InputEvent, select all, then retry rich HTML paste
+    if (readEditorUserText(editor).length === 0) {
+      placeCaretAtStart(editor);
+      try {
+        document.execCommand('insertText', false, ' ');
+      } catch {
+        // ignore
+      }
+      editor.dispatchEvent(
+        new InputEvent('input', {
+          bubbles: true,
+          cancelable: true,
+          inputType: 'insertText',
+          data: ' ',
+        })
+      );
+      await waitMs(100);
+      selectAllInEditor(editor);
+      dispatchRichPaste(editor, payload.html, payload.plainText);
+      await waitMs(250);
+    }
+
+    // Attempt 3: execCommand('insertHTML') fallback only if both rich pastes failed
+    if (readEditorUserText(editor).length === 0) {
       editor.focus();
       try {
         document.execCommand('insertHTML', false, payload.html);
@@ -952,8 +1026,8 @@ async function fillCustomerReply(
       await waitMs(150);
     }
 
-    // Fallback 2: plain text insertText if insertHTML was rejected
-    if (readEditorText(editor).length === 0) {
+    // Attempt 4: plain text fallback
+    if (readEditorUserText(editor).length === 0) {
       editor.focus();
       try {
         document.execCommand('insertText', false, payload.plainText);
@@ -971,7 +1045,7 @@ async function fillCustomerReply(
       await waitMs(150);
     }
 
-    const filled = readEditorText(editor).length > 0;
+    const filled = readEditorUserText(editor).length > 0;
     return {
       ok: filled,
       tabSelected,
