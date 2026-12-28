@@ -456,19 +456,21 @@ function nodeToMarkdown(node: Node, isRoot = false): string {
   }
 
   // Skip visually hidden / screen-reader-only helper nodes (e.g. "Copilot said:"),
-  // but never skip the message root itself if Work IQ places role="status" on it while streaming.
-  if (
-    !isRoot &&
-    (el.getAttribute('aria-hidden') === 'true' ||
-      el.getAttribute('role') === 'status')
-  ) {
+  // but never skip the message root or any container holding rich Markdown elements.
+  // Do NOT skip role="status": Work IQ wraps the live streamed message body inside it.
+  const hasRichContent = Boolean(
+    el.querySelector('h1,h2,h3,h4,h5,h6,p,ul,ol,pre,table')
+  );
+  if (!isRoot && !hasRichContent && el.getAttribute('aria-hidden') === 'true') {
     return '';
   }
   const className = typeof el.className === 'string' ? el.className.toLowerCase() : '';
   if (
-    className.includes('sr-only') ||
-    className.includes('visually-hidden') ||
-    className.includes('screenreader')
+    !isRoot &&
+    !hasRichContent &&
+    (className.includes('sr-only') ||
+      className.includes('visually-hidden') ||
+      className.includes('screenreader'))
   ) {
     return '';
   }
@@ -493,7 +495,10 @@ function nodeToMarkdown(node: Node, isRoot = false): string {
   if (tag === 'br') return '\n';
   if (tag === 'hr') return '\n---\n\n';
 
-  const inner = Array.from(el.childNodes).map((child) => nodeToMarkdown(child)).join('');
+  const children = el.shadowRoot
+    ? Array.from(el.shadowRoot.childNodes)
+    : Array.from(el.childNodes);
+  const inner = children.map((child) => nodeToMarkdown(child)).join('');
 
   // Support ARIA headings (e.g. Fluent UI / Work IQ heading divs)
   if (!/^h[1-6]$/.test(tag) && el.getAttribute('role') === 'heading') {
