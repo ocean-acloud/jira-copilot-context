@@ -1,0 +1,138 @@
+import { describe, expect, it } from 'vitest';
+import {
+  EMAIL_TEMPLATES,
+  MENTION_ID_PLACEHOLDER,
+  MENTION_NAME_PLACEHOLDER,
+  buildEmailTemplatePrompt,
+  getEmailTemplate,
+  renderEmailTemplate,
+} from '../email-templates';
+import { DEFAULT_SETTINGS } from '../storage';
+import type { JiraTicketContext } from '../types';
+
+const SAMPLE_VARS = {
+  reporterName: 'Alice Tan',
+  currentUser: 'Ocean Nguyen',
+  issueSummary: 'Cannot connect to office VPN',
+};
+
+describe('EMAIL_TEMPLATES', () => {
+  it('defines all 6 unique templates with exact AI vs Instant flags', () => {
+    expect(EMAIL_TEMPLATES.map((t) => t.id)).toEqual([
+      'first-response',
+      'first-follow-up',
+      'second-follow-up',
+      'third-follow-up',
+      'cx-confirmed-closure',
+      'wrong-ticket-reopen',
+    ]);
+
+    expect(getEmailTemplate('first-response').requiresCopilot).toBe(true);
+    expect(getEmailTemplate('third-follow-up').requiresCopilot).toBe(true);
+    expect(getEmailTemplate('cx-confirmed-closure').requiresCopilot).toBe(true);
+
+    expect(getEmailTemplate('first-follow-up').requiresCopilot).toBe(false);
+    expect(getEmailTemplate('second-follow-up').requiresCopilot).toBe(false);
+    expect(getEmailTemplate('wrong-ticket-reopen').requiresCopilot).toBe(false);
+  });
+
+  it('never includes Regards/Best Regards signatures and fixes typos', () => {
+    for (const tpl of EMAIL_TEMPLATES) {
+      const rendered = renderEmailTemplate(tpl.id, SAMPLE_VARS, {
+        understanding: 'VPN times out after Windows update.',
+        probingOrResolution: '- Which OS build are you running?\n- Does LAN work?',
+        issueDescription: 'VPN timeout after update.',
+        tenantId: 'tenant-123',
+        resolutionOrInfo: 'Pending LAN test.',
+        resolution: 'Reset VPN profile and verified connection.',
+      });
+
+      expect(rendered.markdown.toLowerCase()).not.toContain('best regards');
+      expect(rendered.markdown.toLowerCase()).not.toContain('regards,');
+      expect(rendered.html).toContain(`data-mention-id="${MENTION_ID_PLACEHOLDER}"`);
+      expect(rendered.html).toContain(`@${MENTION_NAME_PLACEHOLDER}`);
+      expect(rendered.markdown).toContain('@Alice Tan');
+      expect(rendered.plainText).not.toContain('the the ');
+      expect(rendered.html).not.toContain('the the ');
+    }
+  });
+
+  it('substitutes dynamic fields and formats HTML/Markdown properly', () => {
+    const first = renderEmailTemplate(
+      'first-response',
+      SAMPLE_VARS,
+      {
+        understanding: 'User sees error 809 on VPN.',
+        probingOrResolution: '- Confirm public IP\n- Test from another network',
+      },
+      { includeProbing: true }
+    );
+    expect(first.markdown).toContain('**Ocean Nguyen**');
+    expect(first.html).toContain('<strong>aCloud Support</strong>');
+    expect(first.html).toContain('<ul><li><p>Confirm public IP</p></li>');
+
+    const closure = renderEmailTemplate('cx-confirmed-closure', SAMPLE_VARS, {
+      resolution: 'Updated firewall NAT rule.',
+    });
+    expect(closure.markdown).toContain('Cannot connect to office VPN');
+    expect(closure.markdown).toContain('Updated firewall NAT rule.');
+
+    const third = renderEmailTemplate('third-follow-up', SAMPLE_VARS, {
+      issueDescription: 'VPN error 809',
+      tenantId: 'abc-999',
+      resolutionOrInfo: 'Awaiting logs',
+    });
+    expect(third.markdown).toContain('abc-999');
+    expect(third.html).toContain('<strong>Subscription / Tenant ID:</strong> abc-999');
+  });
+
+  it('builds compact follow-up prompts for dynamic templates', () => {
+    const ctx: JiraTicketContext = {
+      issueKey: 'MSS-2387',
+      pageUrl: 'https://acloud-asia.atlassian.net/browse/MSS-2387',
+      pageTitle: 'MSS-2387',
+      capturedAt: Date.now(),
+      httpResponses: [],
+      images: [],
+    };
+    const followUp = buildEmailTemplatePrompt('third-follow-up', ctx, DEFAULT_SETTINGS, true);
+    expect(followUp).toContain('MSS-2387');
+    expect(followUp).toContain('"tenantId"');
+    expect(followUp).not.toContain('## Jira Ticket Context');
+  });
+
+  it('omits probing questions by default and includes them only when enabled', () => {
+    const ctx: JiraTicketContext = {
+      issueKey: 'MSS-2387',
+      pageUrl: 'https://acloud-asia.atlassian.net/browse/MSS-2387',
+      pageTitle: 'MSS-2387',
+      capturedAt: Date.now(),
+      httpResponses: [],
+      images: [],
+    };
+    const defaultPrompt = buildEmailTemplatePrompt(
+      'first-response',
+      ctx,
+      DEFAULT_SETTINGS,
+      true
+    );
+    expect(defaultPrompt).toContain('"understanding"');
+    expect(defaultPrompt).not.toContain('"probingOrResolution"');
+
+    const defaultRendered = renderEmailTemplate('first-response', SAMPLE_VARS, {
+      understanding: 'User sees Error 67.',
+    });
+    expect(defaultRendered.markdown).toContain('User sees Error 67.');
+    expect(defaultRendered.markdown).not.toContain('Could you please share any additional details');
+    expect(defaultRendered.html).not.toContain('Could you please share any additional details');
+
+    const withProbingPrompt = buildEmailTemplatePrompt(
+      'first-response',
+      ctx,
+      DEFAULT_SETTINGS,
+      true,
+      { includeProbing: true }
+    );
+    expect(withProbingPrompt).toContain('"probingOrResolution"');
+  });
+});

@@ -1,0 +1,165 @@
+import {
+  formatMyTicketsContextForPrompt,
+  formatTicketContextForPrompt,
+} from './context-formatter';
+import type {
+  ExtensionSettings,
+  JiraTicketContext,
+  MyTicketsContext,
+  PresetId,
+} from './types';
+
+export interface PresetDefinition {
+  id: PresetId;
+  label: string;
+  shortDescription: string;
+  quickPrompts?: string[];
+}
+
+export const PRESETS: PresetDefinition[] = [
+  {
+    id: 'fill-template-email',
+    label: 'Fill Template Email',
+    shortDescription:
+      'Analyze the full ticket context and all attached images, then generate structured email fields ready to fill into your template.',
+  },
+  {
+    id: 'ask-question',
+    label: 'Ask Question',
+    shortDescription:
+      'Ask anything about this ticket. All captured HTTP context and images are automatically included.',
+    quickPrompts: [
+      'Summarize the ticket, timeline, and everything visible in the screenshots.',
+      'Identify the likely root cause and recommend concrete next steps.',
+      'List open action items, blockers, and any missing information needed from the customer.',
+      'Draft a clear, concise status update for the customer.',
+    ],
+  },
+  {
+    id: 'my-tickets',
+    label: 'My Tickets',
+    shortDescription:
+      'Ask Copilot across ALL Jira tickets assigned to you (summary, priorities, blockers, status report, etc.).',
+  },
+];
+
+export function buildPromptForPreset(
+  presetId: PresetId,
+  context: JiraTicketContext,
+  settings: ExtensionSettings,
+  customQuestion?: string
+): string {
+  const formattedContext = formatTicketContextForPrompt(context, {
+    includeRawHttp: settings.includeRawHttp,
+    maxChars: settings.maxContextChars,
+  });
+
+  const imageInstruction =
+    context.images.length > 0
+      ? `There are ${context.images.length} attached ticket image(s). Always examine every attached image carefully and incorporate details from the screenshots into your answer.`
+      : 'No images were found on this ticket.';
+
+  if (presetId === 'fill-template-email') {
+    const keys = settings.emailFieldMappings.map((m) => m.key).filter(Boolean);
+    const schemaLines = settings.emailFieldMappings
+      .filter((m) => m.key)
+      .map((m) => `  "${m.key}": "<${m.label}>"`)
+      .join(',\n');
+
+    return [
+      'You are an assistant helping with a Jira Service Management / Jira Cloud ticket.',
+      imageInstruction,
+      '',
+      settings.emailTemplatePrompt.trim(),
+      '',
+      `Return ONLY a valid JSON object inside a \`\`\`json code block containing these keys (${keys.join(', ')}):`,
+      '```json',
+      '{',
+      schemaLines || '  "subject": "<Email Subject>",\n  "body": "<Email Body>"',
+      '}',
+      '```',
+      '',
+      'Do not omit any factual detail from the ticket or attached images.',
+      '',
+      '---',
+      formattedContext,
+    ].join('\n');
+  }
+
+  const question = (customQuestion ?? '').trim() || 'Summarize this ticket and all attached images.';
+  return [
+    'You are an assistant analyzing a Jira Service Management / Jira Cloud ticket.',
+    imageInstruction,
+    'Format your response in clean Markdown (headings, bullet lists, tables, and code blocks where helpful).',
+    '',
+    '### User Question',
+    question,
+    '',
+    '---',
+    formattedContext,
+  ].join('\n');
+}
+
+export function buildPromptForMyTickets(
+  ctx: MyTicketsContext,
+  settings: ExtensionSettings,
+  customQuestion?: string
+): string {
+  const formatted = formatMyTicketsContextForPrompt(ctx, settings.maxContextChars);
+  const question =
+    (customQuestion ?? '').trim() ||
+    'Give me a concise overview of all tickets assigned to me, grouped by status and priority, highlighting urgent items, blockers, and suggested next actions.';
+
+  return [
+    'You are an assistant with visibility into all Jira tickets assigned to the user.',
+    'Format your response in clean Markdown (headings, bullet lists, and tables where helpful).',
+    '',
+    '### User Question',
+    question,
+    '',
+    '---',
+    formatted,
+  ].join('\n');
+}
+
+/**
+ * Lightweight prompt for consecutive follow-up turns on the SAME ticket or
+ * My Tickets scope in the same Copilot chat (skips resending context & images).
+ */
+export function buildFollowUpPrompt(
+  presetId: PresetId,
+  settings: ExtensionSettings,
+  customQuestion?: string,
+  scopeLabel = 'this ticket'
+): string {
+  if (presetId === 'fill-template-email') {
+    const keys = settings.emailFieldMappings.map((m) => m.key).filter(Boolean);
+    const schemaLines = settings.emailFieldMappings
+      .filter((m) => m.key)
+      .map((m) => `  "${m.key}": "<${m.label}>"`)
+      .join(',\n');
+
+    return [
+      `Using the context and images already shared in this chat for ${scopeLabel}:`,
+      '',
+      settings.emailTemplatePrompt.trim(),
+      '',
+      `Return ONLY a valid JSON object inside a \`\`\`json code block containing these keys (${keys.join(', ')}):`,
+      '```json',
+      '{',
+      schemaLines || '  "subject": "<Email Subject>",\n  "body": "<Email Body>"',
+      '}',
+      '```',
+    ].join('\n');
+  }
+
+  const question =
+    (customQuestion ?? '').trim() ||
+    `Provide any additional helpful details based on ${scopeLabel}.`;
+
+  return [
+    `Based on the context already shared in this chat for ${scopeLabel}, answer in clean Markdown:`,
+    '',
+    question,
+  ].join('\n');
+}

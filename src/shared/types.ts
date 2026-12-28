@@ -1,0 +1,345 @@
+export type ProcessPhase =
+  | 'idle'
+  | 'extracting_context'
+  | 'fetching_images'
+  | 'opening_copilot'
+  | 'uploading_images'
+  | 'sending_prompt'
+  | 'awaiting_copilot'
+  | 'filling_page'
+  | 'completed'
+  | 'error'
+  | 'cancelled';
+
+export type FeatureId =
+  | 'extract-context'
+  | 'fill-template-email'
+  | 'ask-question'
+  | 'my-tickets'
+  | 'fill-page';
+
+export type PresetId = 'fill-template-email' | 'ask-question' | 'my-tickets';
+
+export type EmailTemplateId =
+  | 'first-response'
+  | 'first-follow-up'
+  | 'second-follow-up'
+  | 'third-follow-up'
+  | 'cx-confirmed-closure'
+  | 'wrong-ticket-reopen';
+
+export interface JiraUserInfo {
+  accountId?: string;
+  displayName?: string;
+  emailAddress?: string;
+}
+
+export interface LockState {
+  isLocked: boolean;
+  activeJobId: string | null;
+  activeFeature: FeatureId | null;
+  phase: ProcessPhase;
+  statusMessage: string;
+  startedAt: number | null;
+  updatedAt: number;
+  error: string | null;
+  copilotTabId?: number | null;
+  requiresCopilotLogin?: boolean;
+}
+
+export interface CapturedHttpEntry {
+  id: string;
+  url: string;
+  method: string;
+  status: number;
+  timestamp: number;
+  operationName?: string;
+  contentType: string;
+  body: unknown;
+  truncated?: boolean;
+}
+
+export interface TicketImageMeta {
+  id: string;
+  filename: string;
+  mimeType: string;
+  size: number;
+  source: 'attachment' | 'media-cdn' | 'dom';
+  sourceUrl: string;
+  thumbnailDataUrl?: string;
+}
+
+export interface TicketImagePayload extends TicketImageMeta {
+  dataUrl: string;
+}
+
+export interface JiraDomFallback {
+  summary?: string;
+  description?: string;
+  status?: string;
+  assignee?: string;
+  reporter?: string;
+  priority?: string;
+}
+
+export interface JiraTicketContext {
+  issueKey: string | null;
+  issueSummary?: string;
+  pageUrl: string;
+  pageTitle: string;
+  capturedAt: number;
+  currentUser?: JiraUserInfo;
+  reporter?: JiraUserInfo;
+  restIssue?: unknown;
+  restComments?: unknown;
+  jsmRequest?: unknown;
+  domFallback?: JiraDomFallback;
+  httpResponses: CapturedHttpEntry[];
+  images: TicketImageMeta[];
+}
+
+export type FieldFillMode = 'value' | 'contenteditable' | 'auto';
+
+export interface EmailFieldMapping {
+  key: string;
+  label: string;
+  selector: string;
+  mode: FieldFillMode;
+}
+
+export type ThemeMode = 'system' | 'light' | 'dark';
+
+export interface ExtensionSettings {
+  copilotUrl: string;
+  includeRawHttp: boolean;
+  maxContextChars: number;
+  autoFillEmail: boolean;
+  emailTemplatePrompt: string;
+  emailFieldMappings: EmailFieldMapping[];
+  theme: ThemeMode;
+}
+
+export interface FillReport {
+  filled: string[];
+  missing: string[];
+}
+
+export interface JobResult {
+  jobId: string;
+  feature: FeatureId;
+  promptSent: string;
+  imagesSentCount: number;
+  responseText: string;
+  parsedEmailFields?: Record<string, string>;
+  fillReport?: FillReport;
+  completedAt: number;
+}
+
+export type CopilotConnectionState =
+  | 'checking'
+  | 'connected'
+  | 'signed_out'
+  | 'not_open'
+  | 'loading'
+  | 'error';
+
+export interface CopilotStatus {
+  state: CopilotConnectionState;
+  message: string;
+  tabId: number | null;
+  url: string | null;
+  checkedAt: number;
+  chatTurnCount?: number;
+}
+
+export interface ChatSessionState {
+  turnCount: number;
+  lastLatencyMs: number | null;
+  lastFailed: boolean;
+  sentScopes: string[];
+  copilotTabId: number | null;
+}
+
+export interface MyTicketSummary {
+  key: string;
+  summary: string;
+  status: string;
+  priority: string;
+  issueType: string;
+  project: string;
+  reporter: string;
+  created: string;
+  updated: string;
+  dueDate?: string;
+  labels: string[];
+  descriptionPreview?: string;
+  latestComment?: string;
+}
+
+export interface MyTicketsContext {
+  siteOrigin: string;
+  totalCount: number;
+  capturedAt: number;
+  tickets: MyTicketSummary[];
+}
+
+export interface ExtensionStateSnapshot {
+  lock: LockState;
+  context: JiraTicketContext | null;
+  lastResult: JobResult | null;
+  settings: ExtensionSettings;
+  activeTabIssueKey: string | null;
+  isJiraTab: boolean;
+  copilotStatus: CopilotStatus;
+}
+
+// Side Panel <-> Service Worker messages
+export type LogLevel = 'info' | 'warn' | 'error' | 'debug';
+export type LogSource = 'sw' | 'jira' | 'copilot' | 'ui';
+
+export interface LogEntry {
+  ts: string;
+  level: LogLevel;
+  source: LogSource;
+  event: string;
+  data?: unknown;
+}
+
+export interface CopilotPollDiagnostics {
+  feedbackCount: number;
+  baselineFeedbackCount: number;
+  messageCount: number;
+  baselineCount: number;
+  matchedStopMeta?: string | null;
+  matchedMessageSelector?: string | null;
+  visibleButtonLabels?: string[];
+  composerRemainingLen?: number;
+}
+
+export type PanelToBackgroundMessage =
+  | { type: 'GET_STATE' }
+  | { type: 'EXTRACT_CONTEXT'; refresh?: boolean }
+  | {
+      type: 'RUN_PRESET';
+      presetId: PresetId;
+      customQuestion?: string;
+      templateId?: EmailTemplateId;
+      includeProbing?: boolean;
+      refreshContext?: boolean;
+    }
+  | { type: 'CANCEL_JOB' }
+  | { type: 'FOCUS_COPILOT_TAB' }
+  | { type: 'NEW_COPILOT_CHAT' }
+  | { type: 'CHECK_COPILOT_STATUS'; openIfClosed?: boolean }
+  | { type: 'CLEAR_STATUS' }
+  | { type: 'CLEAR_RESULTS' }
+  | { type: 'GET_LOGS' }
+  | { type: 'CLEAR_LOGS' }
+  | { type: 'UPDATE_SETTINGS'; settings: ExtensionSettings };
+
+export interface StateUpdatedMessage {
+  type: 'STATE_UPDATED';
+  lock: LockState;
+  context?: JiraTicketContext | null;
+  lastResult?: JobResult | null;
+  settings?: ExtensionSettings;
+  activeTabIssueKey?: string | null;
+  isJiraTab?: boolean;
+  copilotStatus?: CopilotStatus;
+}
+
+// Service Worker <-> Jira Content Script messages
+export type BackgroundToJiraMessage =
+  | { type: 'JIRA_COLLECT_CONTEXT'; lightweight?: boolean }
+  | { type: 'JIRA_COLLECT_MY_TICKETS'; maxTickets?: number }
+  | {
+      type: 'JIRA_FILL_CUSTOMER_REPLY';
+      html: string;
+      plainText: string;
+      greetingPrefix: string;
+      bodyAfterMentionHtml: string;
+      bodyAfterMentionPlain: string;
+      reporter?: JiraUserInfo;
+    };
+
+export interface JiraFillCustomerReplyResponse {
+  ok: boolean;
+  tabSelected: boolean;
+  mentionInserted: boolean;
+  filled: boolean;
+  error?: string;
+}
+
+export interface JiraCollectMyTicketsResponse {
+  ok: true;
+  myTickets: MyTicketsContext;
+}
+
+export interface JiraCollectContextResponse {
+  ok: true;
+  context: JiraTicketContext;
+  imagesPayload: TicketImagePayload[];
+  extraMediaUrls: string[];
+}
+
+// Service Worker <-> Copilot Content Script messages
+export type BackgroundToCopilotMessage =
+  | { type: 'COPILOT_PING' }
+  | { type: 'COPILOT_NEW_CHAT' }
+  | {
+      type: 'COPILOT_SUBMIT';
+      jobId: string;
+      prompt: string;
+      images: TicketImagePayload[];
+      startNewChat?: boolean;
+    }
+  | { type: 'COPILOT_POLL'; jobId: string }
+  | { type: 'COPILOT_CANCEL'; jobId?: string };
+
+export interface CopilotSubmitResponse {
+  ok: boolean;
+  imagesAttached?: number;
+  error?: string;
+  requiresLogin?: boolean;
+  cancelled?: boolean;
+}
+
+export interface CopilotPollResponse {
+  ok: boolean;
+  streaming: boolean;
+  hasNewContent: boolean;
+  hasCompletionBar: boolean;
+  latestText: string;
+  isLoginPage?: boolean;
+  error?: string;
+  diagnostics?: CopilotPollDiagnostics;
+}
+
+export interface CopilotPingResponse {
+  ok: true;
+  ready: boolean;
+  isLoginPage: boolean;
+  url: string;
+}
+
+export interface CopilotAskResponse {
+  ok: boolean;
+  responseText?: string;
+  imagesAttached?: number;
+  error?: string;
+  requiresLogin?: boolean;
+  cancelled?: boolean;
+}
+
+export type RuntimeMessage =
+  | PanelToBackgroundMessage
+  | StateUpdatedMessage
+  | BackgroundToJiraMessage
+  | BackgroundToCopilotMessage;
+
+export interface ApiErrorResponse {
+  ok: false;
+  code?: 'LOCKED' | 'NO_TAB' | 'NOT_JIRA' | 'LOGIN_REQUIRED' | 'ABORTED' | 'ERROR';
+  error: string;
+  lock?: LockState;
+}

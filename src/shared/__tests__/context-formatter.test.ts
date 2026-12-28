@@ -1,0 +1,313 @@
+import { describe, expect, it } from 'vitest';
+import {
+  cleanCopilotResponseText,
+  extractGraphqlOperationName,
+  extractJiraIssueKey,
+  extractMediaFileUuid,
+  formatMyTicketsContextForPrompt,
+  formatTicketContextForPrompt,
+  isRelevantJiraHttpUrl,
+  isTicketContentImageUrl,
+  parseStructuredEmailResponse,
+  preferMediaUrl,
+} from '../context-formatter';
+import { buildFollowUpPrompt } from '../presets';
+import { DEFAULT_SETTINGS } from '../storage';
+import type { JiraTicketContext, MyTicketsContext } from '../types';
+
+describe('extractJiraIssueKey', () => {
+  it('extracts issue keys from standard Jira Cloud / JSM URLs', () => {
+    expect(extractJiraIssueKey('https://acloud-asia.atlassian.net/browse/MSS-2343')).toBe('MSS-2343');
+    expect(
+      extractJiraIssueKey(
+        'https://acloud-asia.atlassian.net/jira/servicedesk/projects/MSS/queues/custom/12?selectedIssue=mss-2343'
+      )
+    ).toBe('MSS-2343');
+    expect(
+      extractJiraIssueKey('https://acloud-asia.atlassian.net/issues/ABC-42')
+    ).toBe('ABC-42');
+    expect(
+      extractJiraIssueKey(
+        'https://acloud-asia.atlassian.net/jira/servicedesk/projects/MSS/queues/issue/MSS-2343'
+      )
+    ).toBe('MSS-2343');
+  });
+
+  it('returns null for non-Jira or ticketless URLs', () => {
+    expect(extractJiraIssueKey('https://m365.cloud.microsoft/chat')).toBeNull();
+    expect(extractJiraIssueKey('https://acloud-asia.atlassian.net/jira/your-work')).toBeNull();
+    expect(extractJiraIssueKey('not-a-url')).toBeNull();
+  });
+});
+
+describe('isRelevantJiraHttpUrl & extractGraphqlOperationName', () => {
+  it('includes ticket-relevant endpoints observed in HAR', () => {
+    expect(
+      isRelevantJiraHttpUrl(
+        'https://acloud-asia.atlassian.net/gateway/api/graphql/pq/2c6f879b?operation=mainIssueAggQuery'
+      )
+    ).toBe(true);
+    expect(
+      isRelevantJiraHttpUrl(
+        'https://acloud-asia.atlassian.net/gateway/api/graphql/pq/01ae87ce?operation=issueViewDevPanelSummaryDataQuery'
+      )
+    ).toBe(true);
+    expect(
+      isRelevantJiraHttpUrl(
+        'https://acloud-asia.atlassian.net/rest/gira/1/?operation=issueViewRemoteDataQuery'
+      )
+    ).toBe(true);
+    expect(
+      isRelevantJiraHttpUrl(
+        'https://acloud-asia.atlassian.net/rest/servicedesk/1/servicedesk/request/116923/request-types'
+      )
+    ).toBe(true);
+    expect(
+      isRelevantJiraHttpUrl('https://acloud-asia.atlassian.net/rest/api/3/issue/MSS-2343')
+    ).toBe(true);
+    expect(isRelevantJiraHttpUrl('https://api.media.atlassian.com/items')).toBe(true);
+  });
+
+  it('excludes noisy telemetry, logging, chrome, and navigation endpoints observed in HAR', () => {
+    expect(
+      isRelevantJiraHttpUrl('https://acloud-asia.atlassian.net/rest/internal/2/log/safe/error')
+    ).toBe(false);
+    expect(
+      isRelevantJiraHttpUrl('https://acloud-asia.atlassian.net/gateway/api/gasv3/api/v1/metadata')
+    ).toBe(false);
+    expect(
+      isRelevantJiraHttpUrl('https://acloud-asia.atlassian.net/gateway/api/session/heartbeat')
+    ).toBe(false);
+    expect(
+      isRelevantJiraHttpUrl(
+        'https://acloud-asia.atlassian.net/gateway/api/post-office/api/v1/placements/jira-side-nav'
+      )
+    ).toBe(false);
+    expect(
+      isRelevantJiraHttpUrl(
+        'https://acloud-asia.atlassian.net/rest/api/2/universal_avatar/view/type/project/avatar/10818'
+      )
+    ).toBe(false);
+    expect(
+      isRelevantJiraHttpUrl(
+        'https://acloud-asia.atlassian.net/gateway/api/graphql/pq/99803d0c?operation=Nav4ProjectsContentQuery'
+      )
+    ).toBe(false);
+    expect(
+      isRelevantJiraHttpUrl(
+        'https://acloud-asia.atlassian.net/gateway/api/graphql/pq/e45293f8?operation=rootUiModificationsQuery'
+      )
+    ).toBe(false);
+  });
+
+  it('extracts GraphQL operationName from query or POST body', () => {
+    expect(
+      extractGraphqlOperationName(
+        'https://acloud-asia.atlassian.net/gateway/api/graphql/pq/abc?operation=mainIssueAggQuery'
+      )
+    ).toBe('mainIssueAggQuery');
+    expect(
+      extractGraphqlOperationName(
+        'https://acloud-asia.atlassian.net/gateway/api/graphql',
+        JSON.stringify({ operationName: 'customTicketQuery' })
+      )
+    ).toBe('customTicketQuery');
+  });
+});
+
+describe('isTicketContentImageUrl & media CDN helpers', () => {
+  it('identifies real ticket content images and excludes avatars/UI chrome', () => {
+    const mediaFull =
+      'https://media-cdn.atlassian.com/ap-southeast-2/v2/cdn/client/64cbedb8-af52-4755-a604-4c417f17920b/file/98a5a4bf-0986-47cf-b87c-6233b76becdf/image?allowAnimated=true&height=0&mode=full-fit';
+    const mediaThumb =
+      'https://media-cdn.atlassian.com/ap-southeast-2/v2/cdn/client/64cbedb8-af52-4755-a604-4c417f17920b/file/98a5a4bf-0986-47cf-b87c-6233b76becdf/image?allowAnimated=true&height=125&mode=crop';
+    const attachmentUrl =
+      'https://acloud-asia.atlassian.net/rest/api/3/attachment/content/12345';
+
+    expect(isTicketContentImageUrl(mediaFull)).toBe(true);
+    expect(isTicketContentImageUrl(mediaThumb)).toBe(true);
+    expect(isTicketContentImageUrl(attachmentUrl)).toBe(true);
+
+    expect(
+      isTicketContentImageUrl(
+        'https://avatar-management--avatars.us-west-2.prod.public.atl-paas.net/712020:abc/128'
+      )
+    ).toBe(false);
+    expect(
+      isTicketContentImageUrl(
+        'https://acloud-asia.atlassian.net/rest/api/2/universal_avatar/view/type/priority/avatar/10559'
+      )
+    ).toBe(false);
+    expect(
+      isTicketContentImageUrl('https://acloud-asia.atlassian.net/jira-favicon-scaled.png')
+    ).toBe(false);
+    expect(
+      isTicketContentImageUrl('https://static.tempo.io/io/non-versioned/img/tempo-logo-2026.png')
+    ).toBe(false);
+
+    expect(extractMediaFileUuid(mediaFull)).toBe('98a5a4bf-0986-47cf-b87c-6233b76becdf');
+    expect(preferMediaUrl(mediaThumb, mediaFull)).toBe(mediaFull);
+    expect(preferMediaUrl(mediaFull, mediaThumb)).toBe(mediaFull);
+  });
+});
+
+describe('formatTicketContextForPrompt', () => {
+  it('formats REST fields, image manifest, and HTTP entries while honoring maxChars', () => {
+    const ctx: JiraTicketContext = {
+      issueKey: 'MSS-2343',
+      pageUrl: 'https://acloud-asia.atlassian.net/browse/MSS-2343',
+      pageTitle: '[MSS-2343] VPN issue',
+      capturedAt: Date.parse('2026-12-28T08:00:00Z'),
+      restIssue: {
+        key: 'MSS-2343',
+        fields: {
+          summary: 'Cannot connect to VPN',
+          status: { name: 'Waiting for support' },
+          description: {
+            type: 'doc',
+            content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Timeout error.' }] }],
+          },
+        },
+      },
+      images: [
+        {
+          id: 'att-1',
+          filename: 'vpn-error.png',
+          mimeType: 'image/png',
+          size: 40960,
+          source: 'attachment',
+          sourceUrl: 'https://acloud-asia.atlassian.net/rest/api/3/attachment/content/1',
+        },
+      ],
+      httpResponses: [
+        {
+          id: 'h1',
+          url: 'https://acloud-asia.atlassian.net/gateway/api/graphql/pq/abc?operation=mainIssueAggQuery',
+          method: 'POST',
+          status: 200,
+          timestamp: Date.now(),
+          operationName: 'mainIssueAggQuery',
+          contentType: 'application/json',
+          body: { data: { issue: { summary: 'Cannot connect to VPN', extra: 'x'.repeat(2000) } } },
+        },
+      ],
+    };
+
+    const full = formatTicketContextForPrompt(ctx, { includeRawHttp: true, maxChars: 10000 });
+    expect(full).toContain('MSS-2343');
+    expect(full).toContain('vpn-error.png');
+    expect(full).toContain('mainIssueAggQuery');
+
+    const capped = formatTicketContextForPrompt(ctx, { includeRawHttp: true, maxChars: 900 });
+    expect(capped.length).toBeLessThanOrEqual(900);
+  });
+});
+
+describe('parseStructuredEmailResponse', () => {
+  it('parses fenced JSON, raw JSON, and falls back to body on plain text', () => {
+    const fenced = 'Here you go:\n```json\n{"to":"a@b.com","subject":"Re: MSS-2343","body":"Hello"}\n```';
+    expect(parseStructuredEmailResponse(fenced, ['to', 'cc', 'subject', 'body'])).toEqual({
+      to: 'a@b.com',
+      subject: 'Re: MSS-2343',
+      body: 'Hello',
+    });
+
+    const raw = '{"subject":"Hi","body":"Details"}';
+    expect(parseStructuredEmailResponse(raw, ['subject', 'body'])).toEqual({
+      subject: 'Hi',
+      body: 'Details',
+    });
+
+    expect(parseStructuredEmailResponse('Just plain text reply', ['to', 'body'])).toEqual({
+      body: 'Just plain text reply',
+    });
+  });
+
+  it('strips "Copilot said:" and parses duplicate {...}JSON{...} blocks with raw newlines', () => {
+    const raw = `###### Copilot said:
+
+{
+"understanding": "VPN drive mapping failed with Error 67.",
+"probingOrResolution": "- Attempted remap
+- Escalated to Andy Koh"
+}JSON{ "understanding": "VPN drive mapping failed with Error 67.", "probingOrResolution": "- Attempted remap\n- Escalated to Andy Koh" }`;
+
+    expect(cleanCopilotResponseText(raw)).not.toMatch(/copilot said/i);
+
+    const parsed = parseStructuredEmailResponse(raw, ['understanding', 'probingOrResolution']);
+    expect(parsed).toEqual({
+      understanding: 'VPN drive mapping failed with Error 67.',
+      probingOrResolution: '- Attempted remap\n- Escalated to Andy Koh',
+    });
+  });
+});
+
+describe('formatMyTicketsContextForPrompt', () => {
+  it('formats assigned tickets with status breakdown, latest comments, and respects maxChars', () => {
+    const ctx: MyTicketsContext = {
+      siteOrigin: 'https://acloud-asia.atlassian.net',
+      totalCount: 2,
+      capturedAt: Date.parse('2026-12-28T08:00:00Z'),
+      tickets: [
+        {
+          key: 'MSS-2343',
+          summary: 'VPN timeout issue',
+          status: 'Waiting for support',
+          priority: 'High',
+          issueType: 'Incident',
+          project: 'Managed Support',
+          reporter: 'Alice',
+          created: '2026-12-20T01:00:00Z',
+          updated: '2026-12-28T06:00:00Z',
+          labels: ['vpn', 'network'],
+          descriptionPreview: 'User cannot connect after Windows update.',
+          latestComment: 'Alice (2026-12-28): Still failing.',
+        },
+        {
+          key: 'MSS-2344',
+          summary: 'Laptop onboarding setup',
+          status: 'In Progress',
+          priority: 'Medium',
+          issueType: 'Request',
+          project: 'Managed Support',
+          reporter: 'Bob',
+          created: '2026-12-22T01:00:00Z',
+          updated: '2026-12-27T04:00:00Z',
+          labels: [],
+          descriptionPreview: 'X'.repeat(800),
+        },
+      ],
+    };
+
+    const full = formatMyTicketsContextForPrompt(ctx, 10000);
+    expect(full).toContain('Total Included: 2 (of 2)');
+    expect(full).toContain('Waiting for support: 1');
+    expect(full).toContain('MSS-2343');
+    expect(full).toContain('Alice (2026-12-28): Still failing.');
+    expect(full).toContain('MSS-2344');
+
+    const capped = formatMyTicketsContextForPrompt(ctx, 680);
+    expect(capped).toContain('MSS-2343');
+    expect(capped).toContain('truncated');
+  });
+});
+
+describe('buildFollowUpPrompt', () => {
+  it('builds compact follow-up prompts without duplicating ticket payloads', () => {
+    const ask = buildFollowUpPrompt('ask-question', DEFAULT_SETTINGS, 'Who owns this?', 'MSS-2343');
+    expect(ask).toContain('MSS-2343');
+    expect(ask).toContain('Who owns this?');
+    expect(ask).toContain('Markdown');
+    expect(ask).not.toContain('## Jira Ticket Context');
+
+    const myTickets = buildFollowUpPrompt('my-tickets', DEFAULT_SETTINGS, 'Which is overdue?', 'your assigned Jira tickets');
+    expect(myTickets).toContain('Which is overdue?');
+    expect(myTickets).toContain('already shared');
+
+    const email = buildFollowUpPrompt('fill-template-email', DEFAULT_SETTINGS, undefined, 'MSS-2343');
+    expect(email).toContain('MSS-2343');
+    expect(email).toContain('```json');
+    expect(email).toContain('"subject"');
+    expect(email).toContain('"body"');
+  });
+});

@@ -1,0 +1,486 @@
+import { formatTicketContextForPrompt } from './context-formatter';
+import type { EmailTemplateId, ExtensionSettings, JiraTicketContext } from './types';
+
+export interface EmailTemplateDynamicField {
+  key: string;
+  label: string;
+  instruction: string;
+}
+
+export interface EmailTemplateDefinition {
+  id: EmailTemplateId;
+  name: string;
+  description: string;
+  requiresCopilot: boolean;
+  hasCustomerMention: boolean;
+  greetingPrefix?: string;
+  dynamicFields: EmailTemplateDynamicField[];
+}
+
+export interface EmailTemplateVars {
+  reporterName: string;
+  currentUser: string;
+  issueSummary: string;
+}
+
+export interface RenderedEmailTemplate {
+  markdown: string;
+  html: string;
+  plainText: string;
+  greetingPrefix: string;
+  bodyAfterMentionHtml: string;
+  bodyAfterMentionPlain: string;
+  hasCustomerMention: boolean;
+}
+
+export const MENTION_ID_PLACEHOLDER = '__MENTION_ID__';
+export const MENTION_NAME_PLACEHOLDER = '__MENTION_NAME__';
+
+export const EMAIL_TEMPLATES: EmailTemplateDefinition[] = [
+  {
+    id: 'first-response',
+    name: '1st Response',
+    description: 'Initial greeting with AI-drafted understanding and probing questions or resolution.',
+    requiresCopilot: true,
+    hasCustomerMention: true,
+    greetingPrefix: 'Hello ',
+    dynamicFields: [
+      {
+        key: 'understanding',
+        label: 'Understanding of the issue',
+        instruction:
+          'Write a concise, clear summary of what the customer is experiencing based on the ticket description, comments, HTTP data, and all attached images.',
+      },
+      {
+        key: 'probingOrResolution',
+        label: 'Probing questions / Resolution',
+        instruction:
+          'Write clear bullet points of probing questions to gather missing details, OR the resolution/troubleshooting steps if already available from the ticket.',
+      },
+    ],
+  },
+  {
+    id: 'first-follow-up',
+    name: '1st Follow Up',
+    description: 'Polite initial check-in asking for any updates from the customer.',
+    requiresCopilot: false,
+    hasCustomerMention: true,
+    greetingPrefix: 'Hi ',
+    dynamicFields: [],
+  },
+  {
+    id: 'second-follow-up',
+    name: '2nd Follow Up',
+    description: 'Gentle reminder asking for approval to archive if no further concerns.',
+    requiresCopilot: false,
+    hasCustomerMention: true,
+    greetingPrefix: 'Hi ',
+    dynamicFields: [],
+  },
+  {
+    id: 'third-follow-up',
+    name: '3rd Follow Up',
+    description: 'Temporary closure notice with AI-filled case summary (no signature/regards).',
+    requiresCopilot: true,
+    hasCustomerMention: true,
+    greetingPrefix: 'Hello ',
+    dynamicFields: [
+      {
+        key: 'issueDescription',
+        label: 'Brief description',
+        instruction: 'One concise sentence summarizing the reported issue.',
+      },
+      {
+        key: 'tenantId',
+        label: 'Subscription / Tenant ID',
+        instruction:
+          'Extract the Subscription ID or Tenant ID from the ticket text, comments, custom fields, or images. If not found, return "N/A".',
+      },
+      {
+        key: 'resolutionOrInfo',
+        label: 'Summary of resolution or pending info',
+        instruction:
+          'Summarize the resolution provided so far or the pending information required from the customer.',
+      },
+    ],
+  },
+  {
+    id: 'cx-confirmed-closure',
+    name: 'CX Confirmed Closure',
+    description: 'Closure confirmation with issue summary and AI-drafted resolution summary.',
+    requiresCopilot: true,
+    hasCustomerMention: true,
+    greetingPrefix: 'Hi ',
+    dynamicFields: [
+      {
+        key: 'resolution',
+        label: 'Summary of resolution provided',
+        instruction:
+          'Write a concise, clear summary of the resolution or fix provided in this ticket.',
+      },
+    ],
+  },
+  {
+    id: 'wrong-ticket-reopen',
+    name: 'Wrong Ticket Reopen - Process Email',
+    description: 'Process reminder asking customers not to reply to closed/existing tickets.',
+    requiresCopilot: false,
+    hasCustomerMention: true,
+    greetingPrefix: 'Hi ',
+    dynamicFields: [],
+  },
+];
+
+export function getEmailTemplate(id?: EmailTemplateId): EmailTemplateDefinition {
+  return EMAIL_TEMPLATES.find((t) => t.id === id) ?? EMAIL_TEMPLATES[0];
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function mentionHtmlSpan(): string {
+  return `<span data-mention-id="${MENTION_ID_PLACEHOLDER}" data-access-level="CONTAINER">@${MENTION_NAME_PLACEHOLDER}</span>`;
+}
+
+function formatTextBlockToHtml(text: string): string {
+  const cleaned = text.replace(/\r\n/g, '\n').trim();
+  if (!cleaned) return '';
+
+  const blocks = cleaned.split(/\n{2,}/);
+  const htmlParts: string[] = [];
+
+  for (const block of blocks) {
+    const lines = block
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length === 0) continue;
+
+    const allBullets = lines.every((l) => /^[-*•]\s+/.test(l));
+    if (allBullets) {
+      const items = lines
+        .map((l) => `<li><p>${escapeHtml(l.replace(/^[-*•]\s+/, ''))}</p></li>`)
+        .join('');
+      htmlParts.push(`<ul>${items}</ul>`);
+    } else {
+      const joined = lines.map(escapeHtml).join('<br>');
+      htmlParts.push(`<p>${joined}</p>`);
+    }
+  }
+
+  return htmlParts.join('');
+}
+
+function cleanVal(val: string | undefined, fallback: string): string {
+  const trimmed = (val ?? '').trim();
+  return trimmed.length > 0 ? trimmed : fallback;
+}
+
+export interface EmailTemplateRenderOptions {
+  includeProbing?: boolean;
+}
+
+export function getActiveDynamicFields(
+  templateId: EmailTemplateId,
+  options?: EmailTemplateRenderOptions
+): EmailTemplateDynamicField[] {
+  const template = getEmailTemplate(templateId);
+  if (templateId === 'first-response' && options?.includeProbing !== true) {
+    return template.dynamicFields.filter((f) => f.key !== 'probingOrResolution');
+  }
+  return template.dynamicFields;
+}
+
+export function buildEmailTemplatePrompt(
+  templateId: EmailTemplateId,
+  context: JiraTicketContext,
+  settings: ExtensionSettings,
+  isFollowUp: boolean,
+  options?: EmailTemplateRenderOptions
+): string {
+  const template = getEmailTemplate(templateId);
+  const fields = getActiveDynamicFields(templateId, options);
+  const schemaLines = fields
+    .map((f) => `  "${f.key}": "<${f.instruction}>"`)
+    .join(',\n');
+
+  const keys = fields.map((f) => f.key);
+  const header = [
+    `Fill ONLY the dynamic fields for the "${template.name}" aCloud Support email template.`,
+    'Do NOT include greetings, signatures, or "Best Regards".',
+    'Keep each value concise, accurate, and ready to paste into a customer email.',
+    'Use `- ` bullets when listing multiple items or probing questions.',
+    '',
+    `Return ONLY a valid JSON object inside a \`\`\`json code block with these exact keys (${keys.join(', ')}):`,
+    '```json',
+    '{',
+    schemaLines,
+    '}',
+    '```',
+  ].join('\n');
+
+  if (isFollowUp) {
+    return [
+      `Using the context and images already shared in this chat for ${context.issueKey ?? 'this ticket'}:`,
+      '',
+      header,
+    ].join('\n');
+  }
+
+  const formattedContext = formatTicketContextForPrompt(context, {
+    includeRawHttp: settings.includeRawHttp,
+    maxChars: settings.maxContextChars,
+  });
+
+  const imageInstruction =
+    context.images.length > 0
+      ? `There are ${context.images.length} attached ticket image(s). Inspect every attached image carefully for error details, IDs, or screenshots.`
+      : 'No images were found on this ticket.';
+
+  return [
+    'You are an aCloud Support assistant.',
+    imageInstruction,
+    '',
+    header,
+    '',
+    '---',
+    formattedContext,
+  ].join('\n');
+}
+
+export function renderEmailTemplate(
+  templateId: EmailTemplateId,
+  vars: EmailTemplateVars,
+  dynamicValues?: Record<string, string>,
+  options?: EmailTemplateRenderOptions
+): RenderedEmailTemplate {
+  const reporter = vars.reporterName.trim() || 'Customer';
+  const agent = vars.currentUser.trim() || 'aCloud Support Associate';
+  const summary = vars.issueSummary.trim() || 'Support Request';
+  const mentionMd = `@${reporter}`;
+
+  const wrapWithGreeting = (
+    greetingPrefix: string,
+    afterMentionMd: string,
+    afterMentionHtml: string,
+    afterMentionPlain: string
+  ): RenderedEmailTemplate => {
+    const greetingMd = `${greetingPrefix}${mentionMd},`;
+    const markdown = `${greetingMd}\n\n${afterMentionMd.trim()}`;
+    const html = `<p>${escapeHtml(greetingPrefix)}${mentionHtmlSpan()},</p>${afterMentionHtml}`;
+    const plainText = `${greetingMd}\n\n${afterMentionPlain.trim()}`;
+    return {
+      markdown,
+      html,
+      plainText,
+      greetingPrefix,
+      bodyAfterMentionHtml: `<p>,</p>${afterMentionHtml}`,
+      bodyAfterMentionPlain: `,\n\n${afterMentionPlain.trim()}`,
+      hasCustomerMention: true,
+    };
+  };
+
+  switch (templateId) {
+    case 'first-response': {
+      const includeProbing = options?.includeProbing === true;
+      const understanding = cleanVal(
+        dynamicValues?.understanding,
+        summary
+      );
+      const probing = includeProbing
+        ? cleanVal(
+            dynamicValues?.probingOrResolution,
+            '- Could you please share any additional details or screenshots that might help us investigate further?'
+          )
+        : '';
+
+      const bodyMd = [
+        'Greetings from **aCloud Support**!',
+        `My name is **${agent}**, and I am the Cloud Support Associate who will be assisting you with this support request.`,
+        '**Based on the case description, we understand that:**',
+        understanding,
+        ...(probing ? [probing] : []),
+        'We are working on your request and will get back to you with an update soon.',
+        'Please feel free to reach out if you have any queries or concerns.',
+        'Looking forward to hearing from you.',
+      ].join('\n\n');
+
+      const bodyHtml = [
+        '<p>Greetings from <strong>aCloud Support</strong>!</p>',
+        `<p>My name is <strong>${escapeHtml(agent)}</strong>, and I am the Cloud Support Associate who will be assisting you with this support request.</p>`,
+        '<p><strong>Based on the case description, we understand that:</strong></p>',
+        formatTextBlockToHtml(understanding),
+        ...(probing ? [formatTextBlockToHtml(probing)] : []),
+        '<p>We are working on your request and will get back to you with an update soon.</p>',
+        '<p>Please feel free to reach out if you have any queries or concerns.</p>',
+        '<p>Looking forward to hearing from you.</p>',
+      ].join('');
+
+      const bodyPlain = [
+        'Greetings from aCloud Support!',
+        `My name is ${agent}, and I am the Cloud Support Associate who will be assisting you with this support request.`,
+        'Based on the case description, we understand that:',
+        understanding,
+        ...(probing ? [probing] : []),
+        'We are working on your request and will get back to you with an update soon.',
+        'Please feel free to reach out if you have any queries or concerns.',
+        'Looking forward to hearing from you.',
+      ].join('\n\n');
+
+      return wrapWithGreeting('Hello ', bodyMd, bodyHtml, bodyPlain);
+    }
+
+    case 'first-follow-up': {
+      const bodyMd = [
+        'Hope you are doing well.',
+        'I just wanted to follow up on my previous communication regarding this ticket and check if there are any updates from your side.',
+        'Should you have any questions or require any further assistance, please feel free to let us know. We look forward to hearing from you.',
+      ].join('\n\n');
+
+      const bodyHtml = [
+        '<p>Hope you are doing well.</p>',
+        '<p>I just wanted to follow up on my previous communication regarding this ticket and check if there are any updates from your side.</p>',
+        '<p>Should you have any questions or require any further assistance, please feel free to let us know. We look forward to hearing from you.</p>',
+      ].join('');
+
+      return wrapWithGreeting('Hi ', bodyMd, bodyHtml, bodyMd);
+    }
+
+    case 'second-follow-up': {
+      const bodyMd = [
+        'Hope you are doing well.',
+        'Not to rush you at all, but I just wanted to check if you had a chance to go through my previous communication.',
+        'If there are no further queries or concerns from your side, I would kindly request your approval to proceed with archiving this case.',
+        'Looking forward to your response.',
+      ].join('\n\n');
+
+      const bodyHtml = [
+        '<p>Hope you are doing well.</p>',
+        '<p>Not to rush you at all, but I just wanted to check if you had a chance to go through my previous communication.</p>',
+        '<p>If there are no further queries or concerns from your side, I would kindly request your approval to proceed with archiving this case.</p>',
+        '<p>Looking forward to your response.</p>',
+      ].join('');
+
+      return wrapWithGreeting('Hi ', bodyMd, bodyHtml, bodyMd);
+    }
+
+    case 'third-follow-up': {
+      const issueDescription = cleanVal(dynamicValues?.issueDescription, summary);
+      const tenantId = cleanVal(dynamicValues?.tenantId, 'N/A');
+      const resolutionOrInfo = cleanVal(
+        dynamicValues?.resolutionOrInfo,
+        'Pending further update from customer.'
+      );
+
+      const bodyMd = [
+        'Good day!',
+        'We have been trying to reach out to you over the past few days but have not heard back. We completely understand that you may be occupied with other priorities.',
+        'As we have not heard back from you, we would like to proceed with a temporary closure of this case. Please note that you can reopen this ticket at any time by simply replying to this email.',
+        'I will proceed with archiving this case by the end of business today. However, the communication channels remain open — please feel free to reach out.',
+        '**Case Summary for your records:**',
+        `- **Issue Description:** ${issueDescription}\n- **Subscription / Tenant ID:** ${tenantId}\n- **Resolution / Info Required:** ${resolutionOrInfo}`,
+        'It was a pleasure working with you. We look forward to serving you again!',
+      ].join('\n\n');
+
+      const bodyHtml = [
+        '<p>Good day!</p>',
+        '<p>We have been trying to reach out to you over the past few days but have not heard back. We completely understand that you may be occupied with other priorities.</p>',
+        '<p>As we have not heard back from you, we would like to proceed with a temporary closure of this case. Please note that you can reopen this ticket at any time by simply replying to this email.</p>',
+        '<p>I will proceed with archiving this case by the end of business today. However, the communication channels remain open — please feel free to reach out.</p>',
+        '<p><strong>Case Summary for your records:</strong></p>',
+        `<ul><li><p><strong>Issue Description:</strong> ${escapeHtml(issueDescription)}</p></li><li><p><strong>Subscription / Tenant ID:</strong> ${escapeHtml(tenantId)}</p></li><li><p><strong>Resolution / Info Required:</strong> ${escapeHtml(resolutionOrInfo)}</p></li></ul>`,
+        '<p>It was a pleasure working with you. We look forward to serving you again!</p>',
+      ].join('');
+
+      const bodyPlain = [
+        'Good day!',
+        'We have been trying to reach out to you over the past few days but have not heard back. We completely understand that you may be occupied with other priorities.',
+        'As we have not heard back from you, we would like to proceed with a temporary closure of this case. Please note that you can reopen this ticket at any time by simply replying to this email.',
+        'I will proceed with archiving this case by the end of business today. However, the communication channels remain open — please feel free to reach out.',
+        'Case Summary for your records:',
+        `- Issue Description: ${issueDescription}\n- Subscription / Tenant ID: ${tenantId}\n- Resolution / Info Required: ${resolutionOrInfo}`,
+        'It was a pleasure working with you. We look forward to serving you again!',
+      ].join('\n\n');
+
+      return wrapWithGreeting('Hello ', bodyMd, bodyHtml, bodyPlain);
+    }
+
+    case 'cx-confirmed-closure': {
+      const resolution = cleanVal(
+        dynamicValues?.resolution,
+        'Issue addressed and confirmed resolved by customer.'
+      );
+
+      const bodyMd = [
+        'Thank you for the confirmation. I will now proceed with resolving this ticket.',
+        'Below is a summary of the case for your records:',
+        `- **Issue Description:** ${summary}\n- **Resolution:** ${resolution}`,
+        'Should you experience any further issues within the scope of this request, please do not hesitate to reopen the support ticket within the next 3 days.',
+        'We are delighted to have you as a valued customer and look forward to assisting you again.',
+        'Once this ticket is closed, you will receive a quick survey, and we would be grateful for your feedback on our service.',
+        'Thank you for contacting **aCloud Support**!',
+      ].join('\n\n');
+
+      const bodyHtml = [
+        '<p>Thank you for the confirmation. I will now proceed with resolving this ticket.</p>',
+        '<p>Below is a summary of the case for your records:</p>',
+        `<ul><li><p><strong>Issue Description:</strong> ${escapeHtml(summary)}</p></li><li><p><strong>Resolution:</strong> ${escapeHtml(resolution)}</p></li></ul>`,
+        '<p>Should you experience any further issues within the scope of this request, please do not hesitate to reopen the support ticket within the next 3 days.</p>',
+        '<p>We are delighted to have you as a valued customer and look forward to assisting you again.</p>',
+        '<p>Once this ticket is closed, you will receive a quick survey, and we would be grateful for your feedback on our service.</p>',
+        '<p>Thank you for contacting <strong>aCloud Support</strong>!</p>',
+      ].join('');
+
+      const bodyPlain = [
+        'Thank you for the confirmation. I will now proceed with resolving this ticket.',
+        'Below is a summary of the case for your records:',
+        `- Issue Description: ${summary}\n- Resolution: ${resolution}`,
+        'Should you experience any further issues within the scope of this request, please do not hesitate to reopen the support ticket within the next 3 days.',
+        'We are delighted to have you as a valued customer and look forward to assisting you again.',
+        'Once this ticket is closed, you will receive a quick survey, and we would be grateful for your feedback on our service.',
+        'Thank you for contacting aCloud Support!',
+      ].join('\n\n');
+
+      return wrapWithGreeting('Hi ', bodyMd, bodyHtml, bodyPlain);
+    }
+
+    case 'wrong-ticket-reopen': {
+      const bodyMd = [
+        'We have noticed that some new support requests are being submitted by replying to previously closed or existing ticket emails.',
+        'Please note that our ticketing system uses email metadata to track conversations. Even if the content of the original email is removed, replying to an existing ticket email may cause the new request to be linked to a previous ticket.',
+        '**To ensure your request is routed and tracked correctly, please use one of the following methods when raising a new issue:**',
+        '- Send a brand-new email to our support mailbox\n- Submit a new request through the support portal',
+        'Please only reply to an existing ticket email when providing additional information or updates related to that specific ticket.',
+        'Following this process helps us avoid delays, maintain accurate reporting, and ensure your request is assigned to the appropriate engineer promptly.',
+        'Thank you for your cooperation and support.',
+      ].join('\n\n');
+
+      const bodyHtml = [
+        '<p>We have noticed that some new support requests are being submitted by replying to previously closed or existing ticket emails.</p>',
+        '<p>Please note that our ticketing system uses email metadata to track conversations. Even if the content of the original email is removed, replying to an existing ticket email may cause the new request to be linked to a previous ticket.</p>',
+        '<p><strong>To ensure your request is routed and tracked correctly, please use one of the following methods when raising a new issue:</strong></p>',
+        '<ul><li><p>Send a brand-new email to our support mailbox</p></li><li><p>Submit a new request through the support portal</p></li></ul>',
+        '<p>Please only reply to an existing ticket email when providing additional information or updates related to that specific ticket.</p>',
+        '<p>Following this process helps us avoid delays, maintain accurate reporting, and ensure your request is assigned to the appropriate engineer promptly.</p>',
+        '<p>Thank you for your cooperation and support.</p>',
+      ].join('');
+
+      const bodyPlain = [
+        'We have noticed that some new support requests are being submitted by replying to previously closed or existing ticket emails.',
+        'Please note that our ticketing system uses email metadata to track conversations. Even if the content of the original email is removed, replying to an existing ticket email may cause the new request to be linked to a previous ticket.',
+        'To ensure your request is routed and tracked correctly, please use one of the following methods when raising a new issue:',
+        '- Send a brand-new email to our support mailbox\n- Submit a new request through the support portal',
+        'Please only reply to an existing ticket email when providing additional information or updates related to that specific ticket.',
+        'Following this process helps us avoid delays, maintain accurate reporting, and ensure your request is assigned to the appropriate engineer promptly.',
+        'Thank you for your cooperation and support.',
+      ].join('\n\n');
+
+      return wrapWithGreeting('Hi ', bodyMd, bodyHtml, bodyPlain);
+    }
+  }
+}

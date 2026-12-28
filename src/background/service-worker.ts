@@ -1,0 +1,1815 @@
+import {
+  cleanCopilotResponseText,
+  extractJiraIssueKey,
+  extractMediaFileUuid,
+  parseStructuredEmailResponse,
+} from '../shared/context-formatter';
+import {
+  buildEmailTemplatePrompt,
+  getActiveDynamicFields,
+  getEmailTemplate,
+  renderEmailTemplate,
+} from '../shared/email-templates';
+import {
+  buildFollowUpPrompt,
+  buildPromptForMyTickets,
+  buildPromptForPreset,
+} from '../shared/presets';
+import {
+  DEFAULT_CHAT_SESSION,
+  DEFAULT_LOCK_STATE,
+  getSessionChat,
+  getSessionContext,
+  getSessionLastResult,
+  getSessionLock,
+  getSessionLogs,
+  getSettings,
+  saveSessionChat,
+  saveSessionContext,
+  saveSessionLastResult,
+  saveSessionLock,
+  saveSessionLogs,
+  saveSettings,
+} from '../shared/storage';
+import type {
+  ApiErrorResponse,
+  ChatSessionState,
+  CopilotAskResponse,
+  CopilotPingResponse,
+  CopilotPollResponse,
+  CopilotStatus,
+  CopilotSubmitResponse,
+  ExtensionStateSnapshot,
+  FeatureId,
+  JiraCollectContextResponse,
+  JiraCollectMyTicketsResponse,
+  JiraFillCustomerReplyResponse,
+  JiraTicketContext,
+  JobResult,
+  LockState,
+  LogEntry,
+  LogLevel,
+  LogSource,
+  PanelToBackgroundMessage,
+  ProcessPhase,
+  StateUpdatedMessage,
+  TicketImageMeta,
+  TicketImagePayload,
+} from '../shared/types';
+
+const MAX_LOG_ENTRIES = 250;
+let logBuffer: LogEntry[] = [];
+let logsLoaded = false;
+
+function compactForLog(value: unknown, maxStr = 320): unknown {
+  if (value === null || value === undefined) return value;
+  if (typeof value === 'string') {
+    return value.length > maxStr ? `${value.slice(0, maxStr)}…(${value.length}c)` : value;
+  }
+  if (typeof value === 'number' || typeof value === 'boolean') return value;
+  if (Array.isArray(value)) {
+    return value.slice(0, 40).map((item) => compactForLog(item, maxStr));
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (k === 'dataUrl' || k === 'thumbnailDataUrl') {
+        out[k] = typeof v === 'string' ? `[dataUrl ${v.length}c]` : v;
+      } else {
+        out[k] = compactForLog(v, maxStr);
+      }
+    }
+    return out;
+  }
+  return String(value);
+}
+
+async function ensureLogsLoaded(): Promise<void> {
+  if (logsLoaded) return;
+  logsLoaded = true;
+  try {
+    logBuffer = await getSessionLogs();
+  } catch {
+    logBuffer = [];
+  }
+}
+
+let logFlushTimer: ReturnType<typeof setTimeout> | null = null;
+
+function flushLogsNow(): void {
+  if (logFlushTimer) {
+    clearTimeout(logFlushTimer);
+    logFlushTimer = null;
+  }
+  void saveSessionLogs(logBuffer).catch(() => {});
+}
+
+function addLog(
+  source: LogSource,
+  level: LogLevel,
+  event: string,
+  data?: unknown
+): void {
+  const entry: LogEntry = {
+    ts: new Date().toISOString(),
+    level,
+    source,
+    event,
+    ...(data !== undefined ? { data: compactForLog(data) } : {}),
+  };
+  logBuffer.push(entry);
+  if (logBuffer.length > MAX_LOG_ENTRIES) {
+    logBuffer = logBuffer.slice(-MAX_LOG_ENTRIES);
+  }
+  if (level === 'error') {
+    flushLogsNow();
+  } else if (!logFlushTimer) {
+    logFlushTimer = setTimeout(flushLogsNow, 1000);
+  }
+}
+
+function formatLogsAsText(entries: LogEntry[]): string {
+  const header = [
+    `=== Jira Copilot Context Diagnostic Log ===`,
+    `Exported: ${new Date().toISOString()}`,
+    `Entries: ${entries.length}`,
+    `Copilot Status: ${currentCopilotStatus.state} (${currentCopilotStatus.message})`,
+    `Lock: isLocked=${currentLock.isLocked} phase=${currentLock.phase} msg="${currentLock.statusMessage}"`,
+    `ChatSession: turns=${chatSession.turnCount} sentScopes=${JSON.stringify(chatSession.sentScopes)} copilotTabId=${chatSession.copilotTabId}`,
+    `===========================================`,
+  ].join('\n');
+
+  const lines = entries.map((e) => {
+    const time = e.ts.slice(11, 23); // HH:MM:SS.mmm
+    const dataStr = e.data !== undefined ? ` | ${JSON.stringify(e.data)}` : '';
+    return `[${time}] [${e.level.toUpperCase()}] [${e.source}] ${e.event}${dataStr}`;
+  });
+
+  return `${header}\n${lines.join('\n')}`;
+}
+
+const WATCHDOG_TIMEOUT_MS = 140_000;
+const COPILOT_HOSTS = ['m365.cloud.microsoft', 'copilot.cloud.microsoft', 'copilot.microsoft.com'];
+const LOGIN_HOSTS = ['login.microsoftonline.com', 'login.live.com', 'login.microsoft.com'];
+const RETRY_DELAYS_MS = [150, 250, 400, 600, 800];
+const MAX_CHAT_TURNS = 12;
+const SLOW_RESPONSE_MS = 90_000;
+
+let chatSession: ChatSessionState = { ...DEFAULT_CHAT_SESSION };
+
+async function loadAndVerifyChatSession(): Promise<ChatSessionState> {
+  const stored = await getSessionChat();
+  chatSession = { ...stored };
+
+  if (chatSession.copilotTabId !== null) {
+    try {
+      const existing = await chrome.tabs.get(chatSession.copilotTabId);
+      if (!existing || !isCopilotUrl(existing.url)) {
+        await resetChatSession();
+      }
+    } catch {
+      // Copilot tab was closed while service worker was suspended
+      await resetChatSession();
+    }
+  } else if (chatSession.turnCount > 0) {
+    // Session had turns without a tracked tab — reset defensively
+    await resetChatSession();
+  }
+
+  return chatSession;
+}
+
+async function resetChatSession(): Promise<void> {
+  chatSession = { ...DEFAULT_CHAT_SESSION };
+  await saveSessionChat(chatSession);
+  if (currentCopilotStatus.chatTurnCount) {
+    setCopilotStatus({
+      ...currentCopilotStatus,
+      chatTurnCount: 0,
+    });
+  }
+}
+
+function shouldRotateChat(session: ChatSessionState): boolean {
+  if (session.turnCount >= MAX_CHAT_TURNS) return true;
+  // Never rotate right after Turn 1/2 — Turn 1 uploads all images and naturally takes longer
+  if (
+    session.turnCount >= 3 &&
+    session.lastLatencyMs !== null &&
+    session.lastLatencyMs >= SLOW_RESPONSE_MS
+  ) {
+    return true;
+  }
+  if (session.lastFailed) return true;
+  return false;
+}
+
+let currentLock: LockState = { ...DEFAULT_LOCK_STATE };
+let currentCopilotStatus: CopilotStatus = {
+  state: 'not_open',
+  message: 'Copilot tab not open',
+  tabId: null,
+  url: null,
+  checkedAt: 0,
+};
+let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
+let activeAbortController: AbortController | null = null;
+
+// In-memory full-resolution image cache keyed by issueKey (or tab URL fallback)
+// Avoids overflowing chrome.storage.session's 10MB quota while keeping ALL images ready for Copilot.
+const imagePayloadCache = new Map<string, TicketImagePayload[]>();
+
+function cacheKeyForContext(ctx: JiraTicketContext): string {
+  return ctx.issueKey ?? ctx.pageUrl;
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      cleanup();
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      cleanup();
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    const cleanup = () => signal?.removeEventListener('abort', onAbort);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function broadcastState(
+  lock: LockState,
+  extras?: {
+    context?: JiraTicketContext | null;
+    lastResult?: JobResult | null;
+    activeTabIssueKey?: string | null;
+    isJiraTab?: boolean;
+    copilotStatus?: CopilotStatus;
+  }
+): void {
+  const msg: StateUpdatedMessage = {
+    type: 'STATE_UPDATED',
+    lock,
+    ...extras,
+  };
+  chrome.runtime.sendMessage(msg).catch(() => {
+    // Side panel may be closed; state is persisted in storage.session
+  });
+}
+
+function setCopilotStatus(status: CopilotStatus): CopilotStatus {
+  currentCopilotStatus = status;
+  broadcastState(currentLock, { copilotStatus: status });
+  return status;
+}
+
+function clearWatchdog(): void {
+  if (watchdogTimer) {
+    clearTimeout(watchdogTimer);
+    watchdogTimer = null;
+  }
+}
+
+async function getActiveTabInfo(): Promise<{ issueKey: string | null; isJiraTab: boolean }> {
+  try {
+    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+    const tab = tabs[0];
+    const url = tab?.url ?? '';
+    return {
+      issueKey: url ? extractJiraIssueKey(url) : null,
+      isJiraTab: isJiraUrl(url),
+    };
+  } catch {
+    return { issueKey: null, isJiraTab: false };
+  }
+}
+
+async function acquireLock(
+  feature: FeatureId,
+  phase: ProcessPhase,
+  statusMessage: string
+): Promise<{ ok: true; jobId: string; signal: AbortSignal } | ApiErrorResponse> {
+  if (currentLock.isLocked) {
+    return {
+      ok: false,
+      code: 'LOCKED',
+      error: `Another operation is in progress: ${currentLock.statusMessage}`,
+      lock: currentLock,
+    };
+  }
+
+  const jobId = `job-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const now = Date.now();
+  const controller = new AbortController();
+  activeAbortController = controller;
+
+  currentLock = {
+    isLocked: true,
+    activeJobId: jobId,
+    activeFeature: feature,
+    phase,
+    statusMessage,
+    startedAt: now,
+    updatedAt: now,
+    error: null,
+    copilotTabId: currentLock.copilotTabId ?? null,
+    requiresCopilotLogin: false,
+  };
+
+  await saveSessionLock(currentLock);
+  broadcastState(currentLock);
+
+  clearWatchdog();
+  watchdogTimer = setTimeout(() => {
+    if (currentLock.isLocked && currentLock.activeJobId === jobId) {
+      activeAbortController?.abort();
+      void releaseLock(
+        'error',
+        'Operation timed out and lock was released.',
+        'The operation exceeded the maximum timeout (140s). Please try again.'
+      );
+    }
+  }, WATCHDOG_TIMEOUT_MS);
+
+  return { ok: true, jobId, signal: controller.signal };
+}
+
+async function updateLock(patch: Partial<LockState>): Promise<void> {
+  currentLock = {
+    ...currentLock,
+    ...patch,
+    updatedAt: Date.now(),
+  };
+  await saveSessionLock(currentLock);
+  broadcastState(currentLock);
+}
+
+async function releaseLock(
+  finalPhase: ProcessPhase,
+  statusMessage: string,
+  error: string | null = null,
+  extras?: {
+    context?: JiraTicketContext | null;
+    lastResult?: JobResult | null;
+    requiresCopilotLogin?: boolean;
+    copilotTabId?: number | null;
+  }
+): Promise<void> {
+  clearWatchdog();
+  activeAbortController = null;
+  currentLock = {
+    isLocked: false,
+    activeJobId: null,
+    activeFeature: null,
+    phase: finalPhase,
+    statusMessage,
+    startedAt: null,
+    updatedAt: Date.now(),
+    error,
+    copilotTabId:
+      extras?.copilotTabId !== undefined ? extras.copilotTabId : currentLock.copilotTabId,
+    requiresCopilotLogin: extras?.requiresCopilotLogin ?? false,
+  };
+  await saveSessionLock(currentLock);
+  broadcastState(currentLock, {
+    context: extras?.context,
+    lastResult: extras?.lastResult,
+  });
+}
+
+function isJiraUrl(url?: string): boolean {
+  if (!url) return false;
+  try {
+    return new URL(url).hostname.endsWith('.atlassian.net');
+  } catch {
+    return false;
+  }
+}
+
+function isCopilotUrl(url?: string): boolean {
+  if (!url) return false;
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return COPILOT_HOSTS.some((h) => host === h || host.endsWith(`.${h}`));
+  } catch {
+    return false;
+  }
+}
+
+function isLoginUrl(url?: string): boolean {
+  if (!url) return false;
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return LOGIN_HOSTS.some((h) => host === h || host.endsWith(`.${h}`));
+  } catch {
+    return false;
+  }
+}
+
+async function getActiveJiraTab(): Promise<chrome.tabs.Tab | ApiErrorResponse> {
+  const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+  const tab = tabs[0];
+  if (!tab || tab.id === undefined) {
+    return { ok: false, code: 'NO_TAB', error: 'No active browser tab found.' };
+  }
+  if (!isJiraUrl(tab.url)) {
+    return {
+      ok: false,
+      code: 'NOT_JIRA',
+      error: 'Please switch to a Jira Cloud ticket tab (*.atlassian.net) first.',
+    };
+  }
+  return tab;
+}
+
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+async function fetchMediaUrlAsPayload(
+  url: string,
+  index: number,
+  signal: AbortSignal
+): Promise<TicketImagePayload | null> {
+  try {
+    const res = await fetch(url, { signal, credentials: 'omit' });
+    if (!res.ok) return null;
+    const contentType = res.headers.get('content-type') || 'image/png';
+    if (!contentType.toLowerCase().startsWith('image/')) return null;
+
+    const buffer = await res.arrayBuffer();
+    if (buffer.byteLength === 0 || buffer.byteLength > 8 * 1024 * 1024) {
+      return null;
+    }
+
+    const base64 = arrayBufferToBase64(buffer);
+    const dataUrl = `data:${contentType};base64,${base64}`;
+    const ext = contentType.split('/')[1]?.split(';')[0] || 'png';
+    const uuid = extractMediaFileUuid(url);
+    const filename = uuid ? `media-${uuid.slice(0, 8)}.${ext}` : `ticket-image-${index}.${ext}`;
+
+    return {
+      id: uuid ? `media-${uuid}` : `media-${index}-${Date.now()}`,
+      filename,
+      mimeType: contentType.split(';')[0],
+      size: buffer.byteLength,
+      source: 'media-cdn',
+      sourceUrl: url,
+      thumbnailDataUrl: buffer.byteLength <= 150 * 1024 ? dataUrl : undefined,
+      dataUrl,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function isReceivingEndMissingError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    msg.includes('Receiving end does not exist') ||
+    msg.includes('Could not establish connection') ||
+    msg.includes('The message port closed')
+  );
+}
+
+/**
+ * Reliably sends a message to a tab's content script, automatically injecting
+ * `scriptFile` and retrying with backoff when the tab was already open before
+ * extension install/reload ("Receiving end does not exist").
+ */
+async function sendMessageToTabReliable<T>(
+  tabId: number,
+  scriptFile: string,
+  message: unknown,
+  signal?: AbortSignal
+): Promise<T> {
+  // First attempt: script may already be loaded
+  try {
+    return (await chrome.tabs.sendMessage(tabId, message)) as T;
+  } catch (firstErr) {
+    if (!isReceivingEndMissingError(firstErr)) {
+      throw firstErr;
+    }
+  }
+
+  // Confirm tab still exists and is injectable
+  const tab = await chrome.tabs.get(tabId);
+  if (!tab.url || tab.url.startsWith('chrome://') || tab.url.startsWith('edge://')) {
+    throw new Error('Cannot connect to this browser page.');
+  }
+  if (isLoginUrl(tab.url)) {
+    throw new Error('LOGIN_REQUIRED');
+  }
+
+  // Inject the content script once and retry with backoff
+  await chrome.scripting.executeScript({
+    target: { tabId },
+    files: [scriptFile],
+  });
+
+  let lastErr: unknown;
+  for (const delay of RETRY_DELAYS_MS) {
+    await sleep(delay, signal);
+    try {
+      return (await chrome.tabs.sendMessage(tabId, message)) as T;
+    } catch (err) {
+      lastErr = err;
+      if (!isReceivingEndMissingError(err)) {
+        throw err;
+      }
+    }
+  }
+
+  throw lastErr instanceof Error
+    ? lastErr
+    : new Error('Could not establish connection to the target tab. Please try again.');
+}
+
+async function performExtractMeta(
+  tabId: number,
+  signal: AbortSignal
+): Promise<JiraTicketContext> {
+  if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+  const collected = await sendMessageToTabReliable<
+    JiraCollectContextResponse | { ok: false; error: string }
+  >(tabId, 'jira-bridge.js', { type: 'JIRA_COLLECT_CONTEXT', lightweight: true }, signal);
+  if (!collected || !('ok' in collected) || !collected.ok) {
+    throw new Error(
+      collected && 'error' in collected
+        ? collected.error
+        : 'Failed to read ticket metadata from Jira.'
+    );
+  }
+  return collected.context;
+}
+
+async function performExtractContext(
+  tabId: number,
+  signal: AbortSignal
+): Promise<{ context: JiraTicketContext; images: TicketImagePayload[] }> {
+  await updateLock({
+    phase: 'extracting_context',
+    statusMessage: 'Reading Jira ticket data & HTTP responses...',
+  });
+
+  if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+
+  const collected = await sendMessageToTabReliable<
+    JiraCollectContextResponse | { ok: false; error: string }
+  >(tabId, 'jira-bridge.js', { type: 'JIRA_COLLECT_CONTEXT' }, signal);
+
+  if (!collected || !('ok' in collected) || !collected.ok) {
+    throw new Error(
+      collected && 'error' in collected
+        ? collected.error
+        : 'Failed to collect context from the Jira tab.'
+    );
+  }
+
+  const allPayloads: TicketImagePayload[] = [...(collected.imagesPayload ?? [])];
+  const allMetas: TicketImageMeta[] = [...(collected.context.images ?? [])];
+  const existingUuids = new Set(
+    allMetas.map((m) => extractMediaFileUuid(m.sourceUrl)).filter(Boolean) as string[]
+  );
+
+  // Fetch cross-origin media-cdn.atlassian.com images in the service worker (uses host_permissions)
+  const extraUrls = (collected.extraMediaUrls ?? []).filter((u) => {
+    const uuid = extractMediaFileUuid(u);
+    return !uuid || !existingUuids.has(uuid);
+  });
+
+  if (extraUrls.length > 0) {
+    await updateLock({
+      phase: 'fetching_images',
+      statusMessage: `Fetching ${extraUrls.length} ticket image(s)...`,
+    });
+
+    const fetched = await Promise.all(
+      extraUrls.map((url, idx) => fetchMediaUrlAsPayload(url, idx + 1, signal))
+    );
+
+    for (const item of fetched) {
+      if (!item) continue;
+      const { dataUrl: _omit, ...meta } = item;
+      allPayloads.push(item);
+      allMetas.push(meta);
+    }
+  }
+
+  const fullContext: JiraTicketContext = {
+    ...collected.context,
+    images: allMetas,
+  };
+
+  imagePayloadCache.set(cacheKeyForContext(fullContext), allPayloads);
+  await saveSessionContext(fullContext);
+
+  return { context: fullContext, images: allPayloads };
+}
+
+/**
+ * Waits until a tab finishes loading AND settles past initial about:blank / SSO redirects.
+ */
+async function waitForTabReady(
+  tabId: number,
+  signal: AbortSignal,
+  timeoutMs = 20_000
+): Promise<chrome.tabs.Tab> {
+  const deadline = Date.now() + timeoutMs;
+  let tab = await chrome.tabs.get(tabId);
+
+  while (Date.now() < deadline) {
+    if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+    tab = await chrome.tabs.get(tabId);
+    const url = tab.url ?? '';
+    const settled =
+      tab.status === 'complete' &&
+      url.length > 0 &&
+      url !== 'about:blank' &&
+      !url.startsWith('chrome://');
+    if (settled) {
+      // Short pause to let immediate client-side auth redirects fire
+      await sleep(500, signal);
+      tab = await chrome.tabs.get(tabId);
+      if (tab.status === 'complete') return tab;
+    }
+    await sleep(350, signal);
+  }
+
+  return tab;
+}
+
+async function ensureBackgroundCopilotTab(
+  copilotUrl: string,
+  signal: AbortSignal
+): Promise<{ tabId: number; requiresLogin: boolean; error?: string }> {
+  await updateLock({
+    phase: 'opening_copilot',
+    statusMessage: 'Opening Microsoft 365 Copilot in the background...',
+  });
+
+  const allTabs = await chrome.tabs.query({});
+  let tab = allTabs.find((t) => isCopilotUrl(t.url) && t.id !== undefined);
+
+  if (!tab) {
+    tab = await chrome.tabs.create({ url: copilotUrl, active: false, pinned: true });
+  }
+
+  if (tab.id === undefined) {
+    throw new Error('Could not open a background Microsoft 365 Copilot tab.');
+  }
+
+  const tabId = tab.id;
+  await updateLock({ copilotTabId: tabId });
+
+  const settled = await waitForTabReady(tabId, signal);
+  if (isLoginUrl(settled.url)) {
+    setCopilotStatus({
+      state: 'signed_out',
+      message: 'Not signed in',
+      tabId,
+      url: settled.url ?? null,
+      checkedAt: Date.now(),
+    });
+    return { tabId, requiresLogin: true };
+  }
+
+  if (!isCopilotUrl(settled.url)) {
+    setCopilotStatus({
+      state: 'signed_out',
+      message: 'Redirected to sign-in or unexpected page',
+      tabId,
+      url: settled.url ?? null,
+      checkedAt: Date.now(),
+    });
+    return {
+      tabId,
+      requiresLogin: true,
+      error:
+        'The background Copilot tab redirected to a sign-in or unexpected page. Open the Copilot tab to finish signing in, then try again.',
+    };
+  }
+
+  try {
+    const ping = await sendMessageToTabReliable<CopilotPingResponse>(
+      tabId,
+      'copilot-bridge.js',
+      { type: 'COPILOT_PING' },
+      signal
+    );
+    if (ping?.isLoginPage) {
+      setCopilotStatus({
+        state: 'signed_out',
+        message: 'Not signed in',
+        tabId,
+        url: settled.url ?? null,
+        checkedAt: Date.now(),
+      });
+      return { tabId, requiresLogin: true };
+    }
+    const host = formatHost(settled.url ?? null);
+    setCopilotStatus({
+      state: ping?.ready ? 'connected' : 'loading',
+      message: ping?.ready
+        ? host
+          ? `Signed in (${host})`
+          : 'Signed in & ready'
+        : 'Initializing Copilot...',
+      tabId,
+      url: settled.url ?? null,
+      checkedAt: Date.now(),
+    });
+    return { tabId, requiresLogin: false };
+  } catch (err) {
+    if (err instanceof Error && err.message === 'LOGIN_REQUIRED') {
+      setCopilotStatus({
+        state: 'signed_out',
+        message: 'Not signed in',
+        tabId,
+        url: settled.url ?? null,
+        checkedAt: Date.now(),
+      });
+      return { tabId, requiresLogin: true };
+    }
+    setCopilotStatus({
+      state: 'error',
+      message: 'Could not connect to Copilot tab',
+      tabId,
+      url: settled.url ?? null,
+      checkedAt: Date.now(),
+    });
+    return {
+      tabId,
+      requiresLogin: true,
+      error:
+        'Could not connect to the Microsoft 365 Copilot tab yet. Click "Open Copilot Tab" below to make sure it is loaded and signed in, then try again.',
+    };
+  }
+}
+
+async function handleExtractContext(): Promise<unknown> {
+  const tabOrErr = await getActiveJiraTab();
+  if ('ok' in tabOrErr && !tabOrErr.ok) return tabOrErr;
+  const tab = tabOrErr as chrome.tabs.Tab;
+
+  const lockRes = await acquireLock(
+    'extract-context',
+    'extracting_context',
+    'Capturing Jira ticket context...'
+  );
+  if (!lockRes.ok) return lockRes;
+
+  try {
+    const { context, images } = await performExtractContext(tab.id!, lockRes.signal);
+    const status = `Captured ${context.issueKey ?? 'ticket'} (${images.length} image${images.length === 1 ? '' : 's'}).`;
+    await releaseLock('completed', status, null, { context });
+    return { ok: true, context, imagesCount: images.length };
+  } catch (err: unknown) {
+    const aborted = err instanceof DOMException && err.name === 'AbortError';
+    const message = err instanceof Error ? err.message : String(err);
+    await releaseLock(
+      aborted ? 'cancelled' : 'error',
+      aborted ? 'Cancelled.' : 'Failed to capture ticket context.',
+      aborted ? null : message
+    );
+    return { ok: false, code: aborted ? 'ABORTED' : 'ERROR', error: message };
+  }
+}
+
+/**
+ * Submits prompt + images to Copilot, then polls synchronously from the
+ * unthrottled MV3 service worker every 600ms so hidden/pinned background tabs
+ * never stall waiting for throttled page timers.
+ */
+async function askCopilotFromServiceWorker(
+  tabId: number,
+  jobId: string,
+  prompt: string,
+  images: TicketImagePayload[],
+  startNewChat: boolean,
+  signal: AbortSignal
+): Promise<CopilotAskResponse> {
+  await ensureLogsLoaded();
+  addLog('sw', 'info', 'COPILOT_SUBMIT_START', {
+    tabId,
+    jobId,
+    promptLen: prompt.length,
+    imagesCount: images.length,
+    startNewChat,
+  });
+
+  const submitRes = await sendMessageToTabReliable<CopilotSubmitResponse>(
+    tabId,
+    'copilot-bridge.js',
+    {
+      type: 'COPILOT_SUBMIT',
+      jobId,
+      prompt,
+      images,
+      startNewChat,
+    },
+    signal
+  );
+
+  addLog('copilot', submitRes?.ok ? 'info' : 'error', 'COPILOT_SUBMIT_RESULT', {
+    ok: submitRes?.ok,
+    imagesAttached: submitRes?.imagesAttached,
+    requiresLogin: submitRes?.requiresLogin,
+    cancelled: submitRes?.cancelled,
+    error: submitRes?.error,
+  });
+
+  if (!submitRes || !submitRes.ok) {
+    return {
+      ok: false,
+      cancelled: submitRes?.cancelled,
+      requiresLogin: submitRes?.requiresLogin,
+      error: submitRes?.error || 'Failed to submit prompt to Microsoft 365 Copilot.',
+    };
+  }
+
+  const startTime = Date.now();
+  const deadline = startTime + 120_000;
+  let lastObservedText = '';
+  let lastChangeAt = Date.now();
+  let sawNewContent = false;
+  let everSawStreaming = false;
+  let lastLoggedSignature = '';
+  let lastPeriodicLogAt = 0;
+  let pollCount = 0;
+
+  while (Date.now() < deadline) {
+    if (signal.aborted) {
+      addLog('sw', 'warn', 'COPILOT_POLL_ABORTED', { pollCount, elapsedMs: Date.now() - startTime });
+      return { ok: false, cancelled: true, error: 'Cancelled by user.' };
+    }
+
+    await sleep(600, signal);
+    pollCount++;
+
+    let poll: CopilotPollResponse;
+    try {
+      poll = (await chrome.tabs.sendMessage(tabId, {
+        type: 'COPILOT_POLL',
+        jobId,
+      })) as CopilotPollResponse;
+    } catch (err) {
+      addLog('copilot', 'warn', 'COPILOT_POLL_ERROR', {
+        pollCount,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      continue;
+    }
+
+    if (!poll || !poll.ok) {
+      addLog('copilot', 'warn', 'COPILOT_POLL_NOT_OK', { pollCount, error: poll?.error });
+      continue;
+    }
+
+    const elapsedMs = Date.now() - startTime;
+    const signature = `${poll.streaming}|${poll.hasNewContent}|${poll.hasCompletionBar}|${poll.latestText.length}|${poll.diagnostics?.feedbackCount ?? -1}|${poll.diagnostics?.messageCount ?? -1}|${poll.diagnostics?.matchedStopMeta ?? ''}`;
+    const shouldPeriodicLog = elapsedMs - lastPeriodicLogAt >= 5000;
+
+    if (pollCount === 1 || signature !== lastLoggedSignature || shouldPeriodicLog) {
+      lastLoggedSignature = signature;
+      if (shouldPeriodicLog) lastPeriodicLogAt = elapsedMs;
+      addLog('copilot', 'debug', 'COPILOT_POLL_STATE', {
+        pollCount,
+        elapsedMs,
+        streaming: poll.streaming,
+        hasNewContent: poll.hasNewContent,
+        hasCompletionBar: poll.hasCompletionBar,
+        latestLen: poll.latestText.length,
+        latestPreview: poll.latestText.slice(0, 120),
+        diagnostics: poll.diagnostics,
+      });
+    }
+
+    if (poll.isLoginPage) {
+      addLog('copilot', 'warn', 'COPILOT_LOGIN_PAGE_DETECTED', { pollCount, elapsedMs });
+      return {
+        ok: false,
+        requiresLogin: true,
+        error: 'Microsoft 365 Copilot requires sign-in. Open the Copilot tab to sign in and try again.',
+      };
+    }
+
+    if (poll.streaming) everSawStreaming = true;
+
+    if (poll.hasNewContent && poll.latestText) {
+      sawNewContent = true;
+      if (poll.latestText !== lastObservedText) {
+        lastObservedText = poll.latestText;
+        lastChangeAt = Date.now();
+      }
+    }
+
+    // Real DOM completion signal: post-response feedback action bar mounted on the
+    // new turn AND Stop/spinner is gone -> return IMMEDIATELY (0ms wait)!
+    if (sawNewContent && poll.hasCompletionBar && !poll.streaming && lastObservedText.length > 0) {
+      addLog('sw', 'info', 'COPILOT_DONE_COMPLETION_BAR', {
+        pollCount,
+        elapsedMs,
+        responseLen: lastObservedText.length,
+      });
+      return {
+        ok: true,
+        responseText: lastObservedText,
+        imagesAttached: submitRes.imagesAttached ?? images.length,
+      };
+    }
+
+    // Safety fallback only if Copilot changes its feedback button DOM in the future:
+    // require streaming to have been observed, then stopped, and text unchanged for 6s.
+    if (
+      sawNewContent &&
+      everSawStreaming &&
+      !poll.streaming &&
+      lastObservedText.length > 0 &&
+      Date.now() - lastChangeAt >= 6000
+    ) {
+      addLog('sw', 'info', 'COPILOT_DONE_STREAM_FALLBACK', {
+        pollCount,
+        elapsedMs,
+        responseLen: lastObservedText.length,
+      });
+      return {
+        ok: true,
+        responseText: lastObservedText,
+        imagesAttached: submitRes.imagesAttached ?? images.length,
+      };
+    }
+
+    if (!sawNewContent && !everSawStreaming && elapsedMs >= 35_000) {
+      addLog('sw', 'error', 'COPILOT_FAIL_FAST_35S', { pollCount, elapsedMs, diagnostics: poll.diagnostics });
+      return {
+        ok: false,
+        error:
+          'Copilot did not start responding within 35s. Open the pinned Copilot tab to check if the message was sent.',
+      };
+    }
+  }
+
+  if (lastObservedText.length > 0) {
+    addLog('sw', 'warn', 'COPILOT_DONE_TIMEOUT_WITH_TEXT', {
+      pollCount,
+      responseLen: lastObservedText.length,
+    });
+    return {
+      ok: true,
+      responseText: lastObservedText,
+      imagesAttached: submitRes.imagesAttached ?? images.length,
+    };
+  }
+
+  addLog('sw', 'error', 'COPILOT_TIMEOUT_EMPTY', { pollCount });
+  return {
+    ok: false,
+    error: 'Timed out waiting for a response from Microsoft 365 Copilot.',
+  };
+}
+
+async function handleRunPreset(
+  message: Extract<PanelToBackgroundMessage, { type: 'RUN_PRESET' }>
+): Promise<unknown> {
+  const tabOrErr = await getActiveJiraTab();
+  if ('ok' in tabOrErr && !tabOrErr.ok) return tabOrErr;
+  const tab = tabOrErr as chrome.tabs.Tab;
+
+  const isMyTickets = message.presetId === 'my-tickets';
+  const isEmailTemplate = message.presetId === 'fill-template-email';
+  const selectedTemplate = isEmailTemplate
+    ? getEmailTemplate(message.templateId)
+    : null;
+  const tabIssueKey = extractJiraIssueKey(tab.url ?? '');
+  const scopeKey = isMyTickets
+    ? 'my-tickets'
+    : `ticket:${tabIssueKey ?? tab.url ?? ''}`;
+
+  // Always reload persisted chat session in case the MV3 service worker restarted
+  const activeSession = await loadAndVerifyChatSession();
+  const rotateChat = shouldRotateChat(activeSession);
+  const isFollowUp =
+    !rotateChat &&
+    activeSession.turnCount > 0 &&
+    activeSession.sentScopes.includes(scopeKey);
+
+  await ensureLogsLoaded();
+  addLog('sw', 'info', 'RUN_PRESET_START', {
+    presetId: message.presetId,
+    templateId: message.templateId,
+    includeProbing: message.includeProbing,
+    scopeKey,
+    rotateChat,
+    isFollowUp,
+    turnCount: activeSession.turnCount,
+    sentScopes: activeSession.sentScopes,
+  });
+
+  const lockRes = await acquireLock(
+    message.presetId,
+    isEmailTemplate && selectedTemplate && !selectedTemplate.requiresCopilot
+      ? 'extracting_context'
+      : isFollowUp
+        ? 'opening_copilot'
+        : 'extracting_context',
+    isEmailTemplate && selectedTemplate && !selectedTemplate.requiresCopilot
+      ? `Loading reporter & filling "${selectedTemplate.name}"...`
+      : isFollowUp
+        ? 'Preparing follow-up using existing chat context...'
+        : isMyTickets
+          ? 'Fetching all tickets assigned to you...'
+          : 'Reading ticket context & images...'
+  );
+  if (!lockRes.ok) return lockRes;
+
+  try {
+    const settings = await getSettings();
+
+    // --- Static Email Templates (no Copilot needed — fast lightweight meta + instant prefill) ---
+    if (isEmailTemplate && selectedTemplate && !selectedTemplate.requiresCopilot) {
+      const context = await performExtractMeta(tab.id!, lockRes.signal);
+      const rendered = renderEmailTemplate(selectedTemplate.id, {
+        reporterName:
+          context.reporter?.displayName ||
+          context.reporter?.emailAddress ||
+          'Customer',
+        currentUser: context.currentUser?.displayName || '',
+        issueSummary: context.issueSummary || context.domFallback?.summary || '',
+      });
+
+      await updateLock({
+        phase: 'filling_page',
+        statusMessage: 'Selecting Reply to customer & filling template...',
+      });
+
+      const fillRes = await sendMessageToTabReliable<JiraFillCustomerReplyResponse>(
+        tab.id!,
+        'jira-bridge.js',
+        {
+          type: 'JIRA_FILL_CUSTOMER_REPLY',
+          html: rendered.html,
+          plainText: rendered.plainText,
+          greetingPrefix: rendered.greetingPrefix,
+          bodyAfterMentionHtml: rendered.bodyAfterMentionHtml,
+          bodyAfterMentionPlain: rendered.bodyAfterMentionPlain,
+          reporter: context.reporter,
+        },
+        lockRes.signal
+      );
+
+      addLog('jira', fillRes?.ok ? 'info' : 'error', 'JIRA_STATIC_FILL_RESULT', fillRes);
+
+      const result: JobResult = {
+        jobId: lockRes.jobId,
+        feature: message.presetId,
+        promptSent: `[Template: ${selectedTemplate.name}]`,
+        imagesSentCount: 0,
+        responseText: rendered.markdown,
+        completedAt: Date.now(),
+      };
+
+      await saveSessionLastResult(result);
+      const fillNote = fillRes?.ok
+        ? fillRes.mentionInserted
+          ? `Prefilled "${selectedTemplate.name}" & tagged customer.`
+          : `Prefilled "${selectedTemplate.name}" in Reply to customer.`
+        : `Draft ready (could not auto-fill: ${fillRes?.error ?? 'editor not found'}).`;
+      await releaseLock('completed', fillNote, null, { lastResult: result });
+      return { ok: true, result };
+    }
+
+    let prompt: string;
+    let images: TicketImagePayload[] = [];
+    let emailContext: JiraTicketContext | null = null;
+
+    if (isEmailTemplate && selectedTemplate) {
+      // Dynamic AI Email Template: use lightweight meta on follow-up turns, full context + images on first turn
+      if (isFollowUp) {
+        emailContext = await performExtractMeta(tab.id!, lockRes.signal);
+      } else {
+        const extracted = await performExtractContext(tab.id!, lockRes.signal);
+        emailContext = extracted.context;
+        images = extracted.images;
+      }
+      prompt = buildEmailTemplatePrompt(
+        selectedTemplate.id,
+        emailContext,
+        settings,
+        isFollowUp,
+        { includeProbing: message.includeProbing }
+      );
+    } else if (isFollowUp) {
+      // Consecutive question on the exact same ticket/scope in the same Copilot chat:
+      // skip redundant Jira fetching and image re-uploads.
+      prompt = buildFollowUpPrompt(
+        message.presetId,
+        settings,
+        message.customQuestion,
+        isMyTickets ? 'your assigned Jira tickets' : tabIssueKey ?? 'this ticket'
+      );
+    } else if (isMyTickets) {
+      const myTicketsRes = await sendMessageToTabReliable<
+        JiraCollectMyTicketsResponse | { ok: false; error: string }
+      >(tab.id!, 'jira-bridge.js', { type: 'JIRA_COLLECT_MY_TICKETS', maxTickets: 150 }, lockRes.signal);
+
+      if (!myTicketsRes || !('ok' in myTicketsRes) || !myTicketsRes.ok) {
+        throw new Error(
+          myTicketsRes && 'error' in myTicketsRes
+            ? myTicketsRes.error
+            : 'Failed to fetch your assigned tickets from Jira.'
+        );
+      }
+
+      prompt = buildPromptForMyTickets(
+        myTicketsRes.myTickets,
+        settings,
+        message.customQuestion
+      );
+    } else {
+      // First turn for this ticket (or after rotating to a new chat):
+      // capture fresh paginated Jira ticket context + all images automatically.
+      const extracted = await performExtractContext(tab.id!, lockRes.signal);
+      images = extracted.images;
+      prompt = buildPromptForPreset(
+        message.presetId,
+        extracted.context,
+        settings,
+        message.customQuestion
+      );
+    }
+
+    const copilot = await ensureBackgroundCopilotTab(settings.copilotUrl, lockRes.signal);
+
+    if (copilot.requiresLogin) {
+      const errorMsg =
+        copilot.error ??
+        'Microsoft 365 Copilot requires sign-in. Click "Open Copilot Tab" below to sign in, then try again.';
+      await releaseLock('error', 'Sign-in required in Copilot tab.', errorMsg, {
+        copilotTabId: copilot.tabId,
+        requiresCopilotLogin: true,
+      });
+      return { ok: false, code: 'LOGIN_REQUIRED', error: errorMsg };
+    }
+
+    await updateLock({
+      phase: images.length > 0 ? 'uploading_images' : 'sending_prompt',
+      statusMessage: rotateChat
+        ? 'Starting fresh Copilot chat for better speed...'
+        : isFollowUp
+          ? 'Sending follow-up to Copilot (reusing chat context)...'
+          : images.length > 0
+            ? `Sending ticket + ${images.length} image${images.length === 1 ? '' : 's'} to Copilot...`
+            : 'Sending context to Copilot...',
+      copilotTabId: copilot.tabId,
+    });
+
+    const awaitingTimer = setTimeout(() => {
+      if (currentLock.isLocked && currentLock.activeJobId === lockRes.jobId) {
+        void updateLock({
+          phase: 'awaiting_copilot',
+          statusMessage:
+            images.length > 0
+              ? `Waiting for Copilot (${images.length} image${images.length === 1 ? '' : 's'} attached)...`
+              : 'Waiting for Copilot response...',
+        });
+      }
+    }, 1500);
+
+    const requestStart = Date.now();
+    let askRes: CopilotAskResponse;
+    try {
+      askRes = await askCopilotFromServiceWorker(
+        copilot.tabId,
+        lockRes.jobId,
+        prompt,
+        images,
+        rotateChat,
+        lockRes.signal
+      );
+    } finally {
+      clearTimeout(awaitingTimer);
+    }
+
+    const latencyMs = Date.now() - requestStart;
+
+    if (!askRes || !askRes.ok) {
+      if (askRes?.cancelled || lockRes.signal.aborted) {
+        await releaseLock('cancelled', 'Cancelled by user.');
+        return { ok: false, code: 'ABORTED', error: 'Cancelled by user.' };
+      }
+      if (askRes?.requiresLogin) {
+        await releaseLock(
+          'error',
+          'Sign-in required in Copilot tab.',
+          askRes.error ?? 'Microsoft 365 Copilot requires sign-in.',
+          { copilotTabId: copilot.tabId, requiresCopilotLogin: true }
+        );
+        return { ok: false, code: 'LOGIN_REQUIRED', error: askRes.error ?? 'Login required.' };
+      }
+      chatSession.lastFailed = true;
+      await saveSessionChat(chatSession);
+      throw new Error(askRes?.error || 'Copilot did not return a response.');
+    }
+
+    // Persist single-chat reuse state so all sent scopes survive switches & MV3 worker sleep
+    const nextScopes = rotateChat
+      ? [scopeKey]
+      : activeSession.sentScopes.includes(scopeKey)
+        ? activeSession.sentScopes
+        : [...activeSession.sentScopes, scopeKey];
+    chatSession = {
+      turnCount: rotateChat ? 1 : activeSession.turnCount + 1,
+      lastLatencyMs: latencyMs,
+      lastFailed: false,
+      sentScopes: nextScopes,
+      copilotTabId: copilot.tabId,
+    };
+    await saveSessionChat(chatSession);
+    setCopilotStatus({
+      ...currentCopilotStatus,
+      state: 'connected',
+      tabId: copilot.tabId,
+      chatTurnCount: chatSession.turnCount,
+      checkedAt: Date.now(),
+    });
+
+    let responseText = cleanCopilotResponseText(askRes.responseText ?? '');
+    let parsedEmailFields: Record<string, string> | undefined;
+    let fillReport: { filled: string[]; missing: string[] } | undefined;
+    let emailStatusNote: string | null = null;
+
+    if (isEmailTemplate && selectedTemplate && emailContext) {
+      const expectedKeys = getActiveDynamicFields(selectedTemplate.id, {
+        includeProbing: message.includeProbing,
+      }).map((f) => f.key);
+      const dynamicValues =
+        parseStructuredEmailResponse(responseText, expectedKeys) ?? {};
+
+      addLog('sw', 'info', 'EMAIL_TEMPLATE_PARSED', {
+        templateId: selectedTemplate.id,
+        expectedKeys,
+        parsedKeys: Object.keys(dynamicValues),
+        rawResponsePreview: responseText.slice(0, 260),
+      });
+
+      const rendered = renderEmailTemplate(
+        selectedTemplate.id,
+        {
+          reporterName:
+            emailContext.reporter?.displayName ||
+            emailContext.reporter?.emailAddress ||
+            'Customer',
+          currentUser: emailContext.currentUser?.displayName || '',
+          issueSummary:
+            emailContext.issueSummary || emailContext.domFallback?.summary || '',
+        },
+        dynamicValues,
+        { includeProbing: message.includeProbing }
+      );
+
+      responseText = rendered.markdown;
+
+      await updateLock({
+        phase: 'filling_page',
+        statusMessage: 'Selecting Reply to customer & filling template...',
+      });
+
+      const fillRes = await sendMessageToTabReliable<JiraFillCustomerReplyResponse>(
+        tab.id!,
+        'jira-bridge.js',
+        {
+          type: 'JIRA_FILL_CUSTOMER_REPLY',
+          html: rendered.html,
+          plainText: rendered.plainText,
+          greetingPrefix: rendered.greetingPrefix,
+          bodyAfterMentionHtml: rendered.bodyAfterMentionHtml,
+          bodyAfterMentionPlain: rendered.bodyAfterMentionPlain,
+          reporter: emailContext.reporter,
+        },
+        lockRes.signal
+      );
+
+      addLog('jira', fillRes?.ok ? 'info' : 'error', 'JIRA_AI_FILL_RESULT', fillRes);
+
+      emailStatusNote = fillRes?.ok
+        ? fillRes.mentionInserted
+          ? `Drafted & prefilled "${selectedTemplate.name}" (customer tagged).`
+          : `Drafted & prefilled "${selectedTemplate.name}" in Reply to customer.`
+        : `Draft ready (could not auto-fill: ${fillRes?.error ?? 'editor not found'}).`;
+    }
+
+    const result: JobResult = {
+      jobId: lockRes.jobId,
+      feature: message.presetId,
+      promptSent: prompt,
+      imagesSentCount: askRes.imagesAttached ?? images.length,
+      responseText,
+      parsedEmailFields,
+      fillReport,
+      completedAt: Date.now(),
+    };
+
+    await saveSessionLastResult(result);
+    await releaseLock(
+      'completed',
+      emailStatusNote ??
+        (isFollowUp
+          ? 'Done (reused chat context).'
+          : `Done (${result.imagesSentCount} image${result.imagesSentCount === 1 ? '' : 's'} sent).`),
+      null,
+      { lastResult: result, copilotTabId: copilot.tabId }
+    );
+    return { ok: true, result };
+  } catch (err: unknown) {
+    const aborted = err instanceof DOMException && err.name === 'AbortError';
+    const messageText = err instanceof Error ? err.message : String(err);
+    const needsLogin = messageText === 'LOGIN_REQUIRED';
+    await releaseLock(
+      aborted ? 'cancelled' : 'error',
+      aborted ? 'Cancelled by user.' : needsLogin ? 'Sign-in required.' : 'Operation failed.',
+      aborted
+        ? null
+        : needsLogin
+          ? 'Microsoft 365 Copilot requires sign-in. Click "Open Copilot Tab" below.'
+          : messageText,
+      needsLogin ? { requiresCopilotLogin: true } : undefined
+    );
+    return { ok: false, code: aborted ? 'ABORTED' : 'ERROR', error: messageText };
+  }
+}
+
+async function handleCancelJob(): Promise<unknown> {
+  if (!currentLock.isLocked) {
+    return { ok: true, alreadyIdle: true };
+  }
+  const jobId = currentLock.activeJobId;
+  const copilotTabId = currentLock.copilotTabId;
+  activeAbortController?.abort();
+
+  if (copilotTabId !== null && copilotTabId !== undefined) {
+    chrome.tabs.sendMessage(copilotTabId, { type: 'COPILOT_CANCEL', jobId }).catch(() => {
+      // ignore if tab was closed
+    });
+  }
+
+  await releaseLock('cancelled', 'Cancelled by user.', null);
+  return { ok: true };
+}
+
+async function handleNewCopilotChat(): Promise<unknown> {
+  const lockRes = await acquireLock(
+    'ask-question',
+    'opening_copilot',
+    'Starting a new Copilot chat...'
+  );
+  if (!lockRes.ok) return lockRes;
+
+  try {
+    const tab = await findCopilotOrLoginTab();
+    if (!tab || tab.id === undefined || !isCopilotUrl(tab.url)) {
+      await resetChatSession();
+      await releaseLock('idle', 'Ready');
+      return { ok: true, started: false };
+    }
+
+    await sendMessageToTabReliable(
+      tab.id,
+      'copilot-bridge.js',
+      { type: 'COPILOT_NEW_CHAT' },
+      lockRes.signal
+    );
+    await resetChatSession();
+    await releaseLock('completed', 'Started a fresh Copilot chat.');
+    return { ok: true, started: true };
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    await releaseLock('error', 'Could not start a new chat.', msg);
+    return { ok: false, error: msg };
+  }
+}
+
+async function handleFocusCopilotTab(): Promise<unknown> {
+  let tabId = currentLock.copilotTabId;
+  if (tabId === null || tabId === undefined) {
+    const tabs = await chrome.tabs.query({});
+    const found = tabs.find((t) => isCopilotUrl(t.url) || isLoginUrl(t.url));
+    tabId = found?.id ?? null;
+  }
+  if (tabId !== null) {
+    try {
+      const tab = await chrome.tabs.update(tabId, { active: true });
+      if (tab?.windowId !== undefined) {
+        await chrome.windows.update(tab.windowId, { focused: true });
+      }
+      return { ok: true, tabId };
+    } catch {
+      // Tab no longer exists
+    }
+  }
+  const settings = await getSettings();
+  const created = await chrome.tabs.create({ url: settings.copilotUrl, active: true });
+  return { ok: true, tabId: created.id };
+}
+
+async function findCopilotOrLoginTab(): Promise<chrome.tabs.Tab | undefined> {
+  const allTabs = await chrome.tabs.query({});
+
+  // Prefer the active tab if it is already a Copilot tab
+  const activeCopilot = allTabs.find((t) => t.active && isCopilotUrl(t.url) && t.id !== undefined);
+  if (activeCopilot) return activeCopilot;
+
+  const copilotTab = allTabs.find((t) => isCopilotUrl(t.url) && t.id !== undefined);
+  if (copilotTab) return copilotTab;
+
+  // Only treat a Microsoft login tab as ours if it's the specific tab we opened/tracked
+  const trackedId = currentLock.copilotTabId ?? currentCopilotStatus.tabId;
+  if (trackedId !== null && trackedId !== undefined) {
+    const tracked = allTabs.find((t) => t.id === trackedId && isLoginUrl(t.url));
+    if (tracked) return tracked;
+  }
+
+  return undefined;
+}
+
+function formatHost(url: string | null): string {
+  if (!url) return '';
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return '';
+  }
+}
+
+async function checkCopilotStatus(openIfClosed = false): Promise<CopilotStatus> {
+  setCopilotStatus({
+    ...currentCopilotStatus,
+    state: 'checking',
+    message: 'Checking Copilot...',
+    checkedAt: Date.now(),
+  });
+
+  try {
+    let tab = await findCopilotOrLoginTab();
+
+    if (!tab) {
+      if (!openIfClosed) {
+        return setCopilotStatus({
+          state: 'not_open',
+          message: 'Copilot tab not open',
+          tabId: null,
+          url: null,
+          checkedAt: Date.now(),
+        });
+      }
+
+      const settings = await getSettings();
+      tab = await chrome.tabs.create({ url: settings.copilotUrl, active: false, pinned: true });
+      if (tab.id === undefined) {
+        return setCopilotStatus({
+          state: 'error',
+          message: 'Could not open Copilot tab',
+          tabId: null,
+          url: null,
+          checkedAt: Date.now(),
+        });
+      }
+      const controller = new AbortController();
+      try {
+        tab = await waitForTabReady(tab.id, controller.signal, 15_000);
+      } catch {
+        // inspect current tab state below
+      }
+    }
+
+    if (tab.id === undefined) {
+      return setCopilotStatus({
+        state: 'not_open',
+        message: 'Copilot tab not open',
+        tabId: null,
+        url: null,
+        checkedAt: Date.now(),
+      });
+    }
+
+    const tabId = tab.id;
+    const url = tab.url ?? null;
+    currentLock.copilotTabId = tabId;
+
+    if (tab.status !== 'complete') {
+      return setCopilotStatus({
+        state: 'loading',
+        message: 'Copilot loading...',
+        tabId,
+        url,
+        checkedAt: Date.now(),
+      });
+    }
+
+    if (isLoginUrl(url ?? undefined)) {
+      return setCopilotStatus({
+        state: 'signed_out',
+        message: 'Not signed in',
+        tabId,
+        url,
+        checkedAt: Date.now(),
+      });
+    }
+
+    if (isCopilotUrl(url ?? undefined)) {
+      const ping = await sendMessageToTabReliable<CopilotPingResponse>(
+        tabId,
+        'copilot-bridge.js',
+        { type: 'COPILOT_PING' }
+      );
+      if (ping?.isLoginPage) {
+        return setCopilotStatus({
+          state: 'signed_out',
+          message: 'Not signed in',
+          tabId,
+          url,
+          checkedAt: Date.now(),
+        });
+      }
+      if (ping?.ready) {
+        const host = formatHost(url);
+        return setCopilotStatus({
+          state: 'connected',
+          message: host ? `Signed in (${host})` : 'Signed in & ready',
+          tabId,
+          url,
+          checkedAt: Date.now(),
+          chatTurnCount: chatSession.turnCount,
+        });
+      }
+      return setCopilotStatus({
+        state: 'loading',
+        message: 'Initializing Copilot...',
+        tabId,
+        url,
+        checkedAt: Date.now(),
+      });
+    }
+
+    return setCopilotStatus({
+      state: 'signed_out',
+      message: 'Not on Copilot page',
+      tabId,
+      url,
+      checkedAt: Date.now(),
+    });
+  } catch (err) {
+    if (err instanceof Error && err.message === 'LOGIN_REQUIRED') {
+      return setCopilotStatus({
+        state: 'signed_out',
+        message: 'Not signed in',
+        tabId: currentCopilotStatus.tabId,
+        url: currentCopilotStatus.url,
+        checkedAt: Date.now(),
+      });
+    }
+    return setCopilotStatus({
+      state: 'error',
+      message: err instanceof Error ? err.message : 'Connection error',
+      tabId: currentCopilotStatus.tabId,
+      url: currentCopilotStatus.url,
+      checkedAt: Date.now(),
+    });
+  }
+}
+
+function notifyActiveTabChanged(): void {
+  void getActiveTabInfo().then(({ issueKey, isJiraTab }) => {
+    broadcastState(currentLock, { activeTabIssueKey: issueKey, isJiraTab });
+  });
+}
+
+async function init(): Promise<void> {
+  try {
+    await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
+  } catch {
+    // older browser builds may not support setPanelBehavior
+  }
+
+  const [storedLock, storedChat] = await Promise.all([
+    getSessionLock(),
+    getSessionChat(),
+  ]);
+  chatSession = { ...storedChat };
+  if (storedLock.isLocked) {
+    currentLock = {
+      ...DEFAULT_LOCK_STATE,
+      phase: 'idle',
+      statusMessage: 'Ready',
+      updatedAt: Date.now(),
+    };
+    await saveSessionLock(currentLock);
+  } else {
+    currentLock = storedLock;
+  }
+}
+
+void init();
+
+chrome.runtime.onInstalled.addListener(() => {
+  void init();
+});
+
+chrome.tabs.onActivated.addListener(() => {
+  notifyActiveTabChanged();
+});
+
+chrome.tabs.onUpdated.addListener((_tabId, info, tab) => {
+  if (info.url || info.status === 'complete') {
+    notifyActiveTabChanged();
+  }
+  if (
+    !currentLock.isLocked &&
+    info.status === 'complete' &&
+    (isCopilotUrl(tab.url) || isLoginUrl(tab.url))
+  ) {
+    void checkCopilotStatus(false);
+  }
+});
+
+chrome.tabs.onRemoved.addListener((removedTabId) => {
+  if (removedTabId === currentCopilotStatus.tabId || removedTabId === chatSession.copilotTabId) {
+    if (currentLock.copilotTabId === removedTabId) {
+      currentLock.copilotTabId = null;
+    }
+    void resetChatSession();
+    if (!currentLock.isLocked) {
+      void checkCopilotStatus(false);
+    }
+  }
+});
+
+chrome.runtime.onMessage.addListener(
+  (
+    message: PanelToBackgroundMessage,
+    _sender,
+    sendResponse: (response: unknown) => void
+  ) => {
+    if (!message || typeof message !== 'object') return false;
+
+    const respondAsync = (promise: Promise<unknown>) => {
+      promise
+        .then((res) => sendResponse(res))
+        .catch((err: unknown) =>
+          sendResponse({
+            ok: false,
+            code: 'ERROR',
+            error: err instanceof Error ? err.message : String(err),
+          })
+        );
+    };
+
+    switch (message.type) {
+      case 'GET_STATE':
+        respondAsync(
+          (async (): Promise<ExtensionStateSnapshot> => {
+            const [context, lastResult, settings, tabInfo, persistedChat] = await Promise.all([
+              getSessionContext(),
+              getSessionLastResult(),
+              getSettings(),
+              getActiveTabInfo(),
+              getSessionChat(),
+            ]);
+            chatSession = { ...persistedChat };
+            const copilotStatus =
+              currentCopilotStatus.checkedAt === 0 && !currentLock.isLocked
+                ? await checkCopilotStatus(true)
+                : { ...currentCopilotStatus, chatTurnCount: chatSession.turnCount };
+            return {
+              lock: currentLock,
+              context,
+              lastResult,
+              settings,
+              activeTabIssueKey: tabInfo.issueKey,
+              isJiraTab: tabInfo.isJiraTab,
+              copilotStatus,
+            };
+          })()
+        );
+        return true;
+
+      case 'CHECK_COPILOT_STATUS':
+        respondAsync(
+          checkCopilotStatus(Boolean(message.openIfClosed)).then((copilotStatus) => ({
+            ok: true,
+            copilotStatus,
+          }))
+        );
+        return true;
+
+      case 'EXTRACT_CONTEXT':
+        respondAsync(handleExtractContext());
+        return true;
+
+      case 'RUN_PRESET':
+        respondAsync(handleRunPreset(message));
+        return true;
+
+      case 'CANCEL_JOB':
+        respondAsync(handleCancelJob());
+        return true;
+
+      case 'FOCUS_COPILOT_TAB':
+        respondAsync(handleFocusCopilotTab());
+        return true;
+
+      case 'NEW_COPILOT_CHAT':
+        respondAsync(handleNewCopilotChat());
+        return true;
+
+      case 'GET_LOGS':
+        respondAsync(
+          (async () => {
+            await ensureLogsLoaded();
+            flushLogsNow();
+            return {
+              ok: true,
+              text: formatLogsAsText(logBuffer),
+              count: logBuffer.length,
+            };
+          })()
+        );
+        return true;
+
+      case 'CLEAR_LOGS':
+        respondAsync(
+          (async () => {
+            if (logFlushTimer) {
+              clearTimeout(logFlushTimer);
+              logFlushTimer = null;
+            }
+            logBuffer = [];
+            logsLoaded = true;
+            await saveSessionLogs([]);
+            return { ok: true };
+          })()
+        );
+        return true;
+
+      case 'CLEAR_RESULTS':
+        if (!currentLock.isLocked) {
+          respondAsync(
+            (async () => {
+              imagePayloadCache.clear();
+              await Promise.all([
+                saveSessionLastResult(null),
+                saveSessionContext(null),
+              ]);
+              await releaseLock('idle', 'Ready', null, {
+                context: null,
+                lastResult: null,
+                requiresCopilotLogin: false,
+              });
+              return { ok: true };
+            })()
+          );
+          return true;
+        }
+        sendResponse({ ok: false, code: 'LOCKED', error: 'Cannot clear results while locked.' });
+        return false;
+
+      case 'CLEAR_STATUS':
+        if (!currentLock.isLocked) {
+          respondAsync(
+            releaseLock('idle', 'Ready', null, { requiresCopilotLogin: false }).then(() => ({
+              ok: true,
+            }))
+          );
+          return true;
+        }
+        sendResponse({ ok: false, code: 'LOCKED', error: 'Cannot clear status while locked.' });
+        return false;
+
+      case 'UPDATE_SETTINGS':
+        respondAsync(
+          saveSettings(message.settings).then((saved) => {
+            chrome.runtime
+              .sendMessage({ type: 'STATE_UPDATED', lock: currentLock, settings: saved })
+              .catch(() => {});
+            return { ok: true, settings: saved };
+          })
+        );
+        return true;
+
+      default:
+        return false;
+    }
+  }
+);
