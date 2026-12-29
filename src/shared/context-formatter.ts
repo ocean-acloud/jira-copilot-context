@@ -664,6 +664,15 @@ function extractJsonStringFields(
 }
 
 /**
+ * Returns true if the text contains at least one balanced JSON object `{ ... }`.
+ */
+export function hasCompleteJsonObject(text: string): boolean {
+  const cleaned = cleanCopilotResponseText(text);
+  if (!cleaned) return false;
+  return extractBalancedJsonObjects(cleaned).length > 0;
+}
+
+/**
  * Extracts structured email field key/value pairs from Copilot's reply.
  * Handles fenced ```json blocks, duplicate `{...}JSON{...}` DOM outputs,
  * literal newlines inside quoted strings, truncated JSON recovery, and plain-text fallback.
@@ -701,6 +710,11 @@ export function parseStructuredEmailResponse(
   // 3. Resilient field recovery for truncated/malformed JSON blocks
   const recovered = extractJsonStringFields(trimmed, expectedKeys);
   if (recovered) return recovered;
+
+  // Never leak raw broken JSON code blocks (e.g. `json ``` { "resol ``` `) into customer emails
+  if (/^(?:json\s*)?```[\s\S]*\{/i.test(trimmed) || /^\{\s*"/.test(trimmed)) {
+    return null;
+  }
 
   // 4. Fallback: put cleaned plain-text reply into `body` (or first expected key)
   const fallbackKey = expectedKeys.includes('body')

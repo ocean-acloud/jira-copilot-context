@@ -7,6 +7,7 @@ import {
   extractMediaFileUuid,
   formatMyTicketsContextForPrompt,
   formatTicketContextForPrompt,
+  hasCompleteJsonObject,
   isRelevantJiraHttpUrl,
   isTicketContentImageUrl,
   markdownToProseMirrorHtml,
@@ -268,6 +269,15 @@ describe('parseStructuredEmailResponse', () => {
     });
     expect(parsed?.understanding).not.toContain('{');
     expect(parsed?.probingOrResolution).not.toContain('```');
+  });
+
+  it('detects balanced JSON objects and refuses to leak partial JSON fences', () => {
+    const partial = 'json\n```\n{ "resol\n```';
+    const complete = '```json\n{"resolution":"MFA reset completed."}\n```';
+
+    expect(hasCompleteJsonObject(partial)).toBe(false);
+    expect(hasCompleteJsonObject(complete)).toBe(true);
+    expect(parseStructuredEmailResponse(partial, ['resolution'])).toBeNull();
   });
 });
 

@@ -5,6 +5,7 @@ import {
   extractJiraIssueKey,
   extractMediaFileUuid,
   formatTicketContextForPrompt,
+  hasCompleteJsonObject,
   markdownToProseMirrorHtml,
   parseStructuredEmailResponse,
 } from '../shared/context-formatter';
@@ -888,6 +889,7 @@ async function askCopilotFromServiceWorker(
   images: TicketImagePayload[],
   contextFile: ContextFileAttachment | undefined,
   startNewChat: boolean,
+  expectJson: boolean,
   signal: AbortSignal
 ): Promise<CopilotAskResponse> {
   await ensureLogsLoaded();
@@ -938,6 +940,7 @@ async function askCopilotFromServiceWorker(
   let lastChangeAt = Date.now();
   let sawNewContent = false;
   let everSawStreaming = false;
+  let stablePolls = 0;
   let lastLoggedSignature = '';
   let lastPeriodicLogAt = 0;
   let pollCount = 0;
@@ -1000,25 +1003,34 @@ async function askCopilotFromServiceWorker(
 
     if (poll.streaming) everSawStreaming = true;
 
-    let textChangedThisPoll = false;
     if (poll.hasNewContent && poll.latestText) {
       sawNewContent = true;
       if (poll.latestText !== lastObservedText) {
         lastObservedText = poll.latestText;
         lastChangeAt = Date.now();
-        textChangedThisPoll = true;
+        stablePolls = 0;
+      } else {
+        stablePolls++;
       }
     }
 
     // Real DOM completion signal: post-response feedback action bar mounted on the
-    // new turn, Stop/spinner is gone, AND text did not change on this poll (prevents
-    // capturing mid-flush truncated JSON/text when the bar mounts on the final chunk).
+    // new turn, Stop/spinner is gone, AND content has stabilized. When expecting JSON
+    // (AI email templates), also wait for a balanced `{ ... }` object (or 10s quiet)
+    // so mid-stream snippets like `json ``` { "resol ``` ` are never captured early.
+    const jsonReady =
+      !expectJson ||
+      (hasCompleteJsonObject(lastObservedText) && stablePolls >= 1) ||
+      Date.now() - lastChangeAt >= 10_000;
+    const textStable =
+      stablePolls >= 1 && (lastObservedText.length >= 40 || stablePolls >= 2);
+
     if (
       sawNewContent &&
       poll.hasCompletionBar &&
       !poll.streaming &&
-      !textChangedThisPoll &&
-      lastObservedText.length > 0
+      lastObservedText.length > 0 &&
+      (expectJson ? jsonReady : textStable)
     ) {
       addLog('sw', 'info', 'COPILOT_DONE_COMPLETION_BAR', {
         pollCount,
@@ -1614,6 +1626,7 @@ async function handleRunPreset(
         images,
         contextFile,
         rotateChat,
+        Boolean(isEmailTemplate && selectedTemplate?.requiresCopilot),
         lockRes.signal
       );
     } finally {
