@@ -18,6 +18,7 @@ import {
   buildInternalNotePrompt,
   buildPromptForMyTickets,
 } from '../presets';
+import { buildZip, textToUint8Array } from '../zip-builder';
 import { DEFAULT_SETTINGS } from '../storage';
 import type { JiraTicketContext, MyTicketsContext } from '../types';
 
@@ -329,13 +330,26 @@ describe('formatMyTicketsContextForPrompt', () => {
       stats: {
         totalTouched: 2,
         currentlyAssigned: 1,
+        openAssignedToMe: 0,
+        resolvedAssignedToMe: 1,
         resolvedCount: 1,
         openCount: 1,
         escalatedOrReassignedCount: 1,
+        contributedOtherCount: 0,
         myCommentsCount: 4,
         myTransitionsCount: 3,
         myWorklogMinutes: 90,
+        imagesCount: 1,
         escalatedToBreakdown: { 'Andy Koh': 1 },
+        slaSummary: {
+          'Time to first response': {
+            met: 14,
+            breached: 1,
+            ongoingOk: 0,
+            ongoingBreached: 0,
+            paused: 0,
+          },
+        },
         byStatus: { Resolved: 1, 'In Progress': 1 },
         byPriority: { High: 1, Medium: 1 },
         byProject: { MSS: 2 },
@@ -367,6 +381,22 @@ describe('formatMyTicketsContextForPrompt', () => {
               detail: 'Reassigned Ocean Nguyen -> Andy Koh',
             },
           ],
+          slas: [
+            {
+              name: 'Time to first response',
+              status: 'met',
+              breached: false,
+              elapsed: '10m',
+              goal: '4h',
+            },
+            {
+              name: 'Time to resolution',
+              status: 'breached',
+              breached: true,
+              elapsed: '9h',
+              goal: '8h',
+            },
+          ],
         },
       ],
     };
@@ -377,7 +407,10 @@ describe('formatMyTicketsContextForPrompt', () => {
     expect(output).toContain('Pre-Computed Activity & Report Metrics (exact)');
     expect(output).toContain('Escalated / Reassigned Away: 1');
     expect(output).toContain('Escalated To: Andy Koh (1)');
-    expect(output).toContain('My Time Logged: 90 min (1.5h)');
+    expect(output).toContain('My Time Logged (in period): 90 min (1.5h)');
+    expect(output).toContain('Compressed Images Included: 1');
+    expect(output).toContain('Time to first response: 14 met, 1 breached (93.3% met)');
+    expect(output).toContain('SLAs: Time to first response: MET (10m / 4h); Time to resolution: BREACHED (9h / 8h)');
     expect(output).toContain('Escalated -> Andy Koh (2026-12-27)');
     expect(output).toContain('Reassigned Ocean Nguyen -> Andy Koh');
     expect(output).toContain('My comments (2): (2026-12-27) Escalated for on-site check.');
@@ -481,12 +514,16 @@ describe('markdownToProseMirrorHtml & buildInternalNotePrompt', () => {
       stats: {
         totalTouched: 1,
         currentlyAssigned: 1,
+        openAssignedToMe: 1,
+        resolvedAssignedToMe: 0,
         resolvedCount: 0,
         openCount: 1,
         escalatedOrReassignedCount: 0,
+        contributedOtherCount: 0,
         myCommentsCount: 0,
         myTransitionsCount: 0,
         myWorklogMinutes: 0,
+        imagesCount: 0,
         escalatedToBreakdown: {},
         byStatus: { Open: 1 },
         byPriority: {},
@@ -521,8 +558,30 @@ describe('markdownToProseMirrorHtml & buildInternalNotePrompt', () => {
       'jira-my-activity-30d.txt'
     );
     expect(reportPrompt).toContain('jira-my-activity-30d.txt');
-    expect(reportPrompt).toContain('Total Cases Handled: 1');
+    expect(reportPrompt).toContain('Total Cases in Period: 1');
     expect(reportPrompt).not.toContain('MSS-1');
+  });
+
+  it('builds a valid PKZIP archive containing report markdown and image entries', () => {
+    const zip = buildZip([
+      { path: 'jira-my-report-30d.md', data: textToUint8Array('# Report\nHello') },
+      { path: 'images/MSS-1/01-shot.jpg', data: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]) },
+    ]);
+    // Local file header signature: PK\x03\x04
+    expect(zip[0]).toBe(0x50);
+    expect(zip[1]).toBe(0x4b);
+    expect(zip[2]).toBe(0x03);
+    expect(zip[3]).toBe(0x04);
+
+    const decoded = new TextDecoder().decode(zip);
+    expect(decoded).toContain('jira-my-report-30d.md');
+    expect(decoded).toContain('images/MSS-1/01-shot.jpg');
+    expect(decoded).toContain('# Report');
+    // End of central directory signature: PK\x05\x06
+    expect(zip[zip.length - 22]).toBe(0x50);
+    expect(zip[zip.length - 21]).toBe(0x4b);
+    expect(zip[zip.length - 20]).toBe(0x05);
+    expect(zip[zip.length - 19]).toBe(0x06);
   });
 
   it('exports unlimited full comments, worklogs, and actions without truncation', () => {

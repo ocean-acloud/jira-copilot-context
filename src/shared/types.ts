@@ -191,6 +191,37 @@ export interface MyTicketWorklog {
   comment?: string;
 }
 
+export interface ExportedImageFile {
+  path: string;
+  dataUrl: string;
+  size: number;
+}
+
+export type SlaCycleStatus =
+  | 'met'
+  | 'breached'
+  | 'ongoing_ok'
+  | 'ongoing_paused'
+  | 'ongoing_breached';
+
+export interface MyTicketSla {
+  name: string;
+  status: SlaCycleStatus;
+  breached: boolean;
+  paused?: boolean;
+  goal?: string;
+  elapsed?: string;
+  remaining?: string;
+}
+
+export interface SlaMetricSummary {
+  met: number;
+  breached: number;
+  ongoingOk: number;
+  ongoingBreached: number;
+  paused: number;
+}
+
 export interface MyTicketSummary {
   key: string;
   summary: string;
@@ -217,18 +248,25 @@ export interface MyTicketSummary {
   myTimeSpentSeconds?: number;
   myWorklogs?: MyTicketWorklog[];
   myActions?: MyTicketAction[];
+  imagePaths?: string[];
+  slas?: MyTicketSla[];
 }
 
 export interface MyTicketsStats {
   totalTouched: number;
   currentlyAssigned: number;
+  openAssignedToMe: number;
+  resolvedAssignedToMe: number;
   resolvedCount: number;
   openCount: number;
   escalatedOrReassignedCount: number;
+  contributedOtherCount: number;
   myCommentsCount: number;
   myTransitionsCount: number;
   myWorklogMinutes: number;
+  imagesCount: number;
   escalatedToBreakdown: Record<string, number>;
+  slaSummary?: Record<string, SlaMetricSummary>;
   byStatus: Record<string, number>;
   byPriority: Record<string, number>;
   byProject: Record<string, number>;
@@ -238,6 +276,8 @@ export interface MyTicketsStats {
 export interface MyTicketsContext {
   siteOrigin: string;
   timeframe?: MyTicketsTimeframe;
+  jqlUsed?: string;
+  cutoffIso?: string;
   currentUser?: JiraUserInfo;
   totalCount: number;
   capturedAt: number;
@@ -339,6 +379,7 @@ export interface JiraFillCustomerReplyResponse {
 export interface JiraCollectMyTicketsResponse {
   ok: true;
   myTickets: MyTicketsContext;
+  exportedImages?: ExportedImageFile[];
 }
 
 export interface JiraCollectContextResponse {

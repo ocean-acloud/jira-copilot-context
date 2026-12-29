@@ -1078,7 +1078,7 @@ async function handleRunPreset(
       : isFollowUp
         ? 'Preparing follow-up using existing chat context...'
         : isMyTickets
-          ? 'Fetching your Jira cases, escalations & history...'
+          ? 'Fetching your Jira cases, history & compressing images...'
           : 'Reading ticket context & images...'
   );
   if (!lockRes.ok) return lockRes;
@@ -1159,14 +1159,18 @@ async function handleRunPreset(
       }
 
       const mt = myTicketsRes.myTickets;
+      const exportedImages = myTicketsRes.exportedImages ?? [];
       const fullMarkdown = buildPromptForMyTickets(
         mt,
         { ...settings, maxContextChars: Number.POSITIVE_INFINITY },
         message.customQuestion
       );
       const dateStamp = new Date().toISOString().slice(0, 10);
-      const filename = `jira-my-report-${myTicketsTimeframe}-${dateStamp}.md`;
+      const mdFilename = `jira-my-report-${myTicketsTimeframe}-${dateStamp}.md`;
+      const zipFilename = `jira-my-report-${myTicketsTimeframe}-${dateStamp}.zip`;
+      const outputFilename = exportedImages.length > 0 ? zipFilename : mdFilename;
 
+      const totalImageBytes = exportedImages.reduce((sum, img) => sum + img.size, 0);
       const s = mt.stats;
       const escalatedTargets = s
         ? Object.entries(s.escalatedToBreakdown)
@@ -1177,53 +1181,81 @@ async function handleRunPreset(
 
       const summaryMd = [
         `### Report Data Exported`,
-        `- **File:** \`${filename}\` (${(fullMarkdown.length / 1024).toFixed(1)} KB, **0 truncation**)`,
+        `- **File:** \`${outputFilename}\` (${((fullMarkdown.length + totalImageBytes) / 1024).toFixed(1)} KB, **0 truncation**)`,
         `- **Timeframe:** ${myTicketsTimeframe === 'all' ? 'All time' : `Last ${myTicketsTimeframe.replace('d', '')} days`}`,
-        `- **Total Cases Included:** ${mt.tickets.length} (of ${mt.totalCount})`,
+        `- **Total Cases in Period:** ${mt.tickets.length}`,
         ...(s
           ? [
-              `- **Currently Assigned:** ${s.currentlyAssigned}`,
-              `- **Resolved / Closed:** ${s.resolvedCount}`,
-              `- **Open / In Progress:** ${s.openCount}`,
+              `- **Open — Assigned to Me:** ${s.openAssignedToMe}`,
+              `- **Resolved / Closed — Assigned to Me:** ${s.resolvedAssignedToMe}`,
               `- **Escalated / Reassigned Away:** ${s.escalatedOrReassignedCount}${escalatedTargets ? ` (${escalatedTargets})` : ''}`,
-              `- **My Comments Written:** ${s.myCommentsCount}`,
-              `- **My Status Transitions:** ${s.myTransitionsCount}`,
+              `- **Other Contributed (Not Assigned to Me):** ${s.contributedOtherCount}`,
+              `- **My Comments (in period):** ${s.myCommentsCount}`,
+              `- **My Status Transitions (in period):** ${s.myTransitionsCount}`,
               ...(s.myWorklogMinutes > 0
                 ? [
-                    `- **My Time Logged:** ${s.myWorklogMinutes} min (${(s.myWorklogMinutes / 60).toFixed(1)}h)`,
+                    `- **My Time Logged (in period):** ${s.myWorklogMinutes} min (${(s.myWorklogMinutes / 60).toFixed(1)}h)`,
                   ]
+                : []),
+              `- **Compressed Images Bundled:** ${s.imagesCount}`,
+              ...(s.slaSummary && Object.keys(s.slaSummary).length > 0
+                ? Object.entries(s.slaSummary)
+                    .sort((a, b) => a[0].localeCompare(b[0]))
+                    .map(([name, m]) => {
+                      const completed = m.met + m.breached;
+                      const pct =
+                        completed > 0
+                          ? ` (${((m.met / completed) * 100).toFixed(1)}% met)`
+                          : '';
+                      return `- **SLA — ${name}:** ${m.met} met, ${m.breached} breached${m.ongoingBreached > 0 ? `, ${m.ongoingBreached} ongoing breached` : ''}${pct}`;
+                    })
                 : []),
             ]
           : []),
         '',
-        'The complete prompt + all untruncated Jira case history has been downloaded to your computer. Attach or paste it into Copilot whenever you want to generate your report.',
+        exportedImages.length > 0
+          ? `Downloaded \`${zipFilename}\` containing \`${mdFilename}\` + **${exportedImages.length}** compressed screenshot(s) under \`images/\`.`
+          : `Downloaded \`${mdFilename}\` containing your complete prompt and all untruncated Jira case history.`,
       ].join('\n');
 
       const result: JobResult = {
         jobId: lockRes.jobId,
         feature: message.presetId,
-        promptSent: `[Exported ${filename}]`,
-        imagesSentCount: 0,
+        promptSent: `[Exported ${outputFilename}]`,
+        imagesSentCount: exportedImages.length,
         responseText: summaryMd,
         completedAt: Date.now(),
       };
 
       addLog('sw', 'info', 'MY_TICKETS_EXPORTED', {
-        filename,
+        filename: outputFilename,
         timeframe: myTicketsTimeframe,
         ticketCount: mt.tickets.length,
-        totalCount: mt.totalCount,
-        bytes: fullMarkdown.length,
+        imagesCount: exportedImages.length,
+        mdBytes: fullMarkdown.length,
+        imageBytes: totalImageBytes,
+        jqlUsed: mt.jqlUsed,
       });
 
       await saveSessionLastResult(result);
       await releaseLock(
         'completed',
-        `Exported ${mt.tickets.length} case(s) to ${filename}.`,
+        exportedImages.length > 0
+          ? `Exported ${mt.tickets.length} case(s) + ${exportedImages.length} image(s) to ${zipFilename}.`
+          : `Exported ${mt.tickets.length} case(s) to ${mdFilename}.`,
         null,
         { lastResult: result }
       );
-      return { ok: true, result, downloadFile: { filename, content: fullMarkdown } };
+      return {
+        ok: true,
+        result,
+        downloadBundle: {
+          zipFilename,
+          mdFilename,
+          mdContent: fullMarkdown,
+          images: exportedImages,
+        },
+      };
     }
 
     let prompt: string;

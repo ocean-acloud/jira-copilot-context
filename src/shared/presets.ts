@@ -120,16 +120,16 @@ export function buildPromptForMyTickets(
         ctx.stats
           ? [
               '### Pre-Computed Activity & Report Metrics (exact)',
-              `- Total Cases Handled: ${ctx.stats.totalTouched}`,
-              `- Currently Assigned to Me: ${ctx.stats.currentlyAssigned}`,
-              `- Resolved / Closed: ${ctx.stats.resolvedCount}`,
-              `- Open / In Progress: ${ctx.stats.openCount}`,
+              `- Total Cases in Period: ${ctx.stats.totalTouched}`,
+              `- Open — Assigned to Me: ${ctx.stats.openAssignedToMe}`,
+              `- Resolved / Closed — Assigned to Me: ${ctx.stats.resolvedAssignedToMe}`,
               `- Escalated / Reassigned Away: ${ctx.stats.escalatedOrReassignedCount}`,
-              `- My Comments Written: ${ctx.stats.myCommentsCount}`,
-              `- My Status Transitions: ${ctx.stats.myTransitionsCount}`,
+              `- Other Contributed (Not Assigned to Me): ${ctx.stats.contributedOtherCount}`,
+              `- My Comments (in period): ${ctx.stats.myCommentsCount}`,
+              `- My Status Transitions (in period): ${ctx.stats.myTransitionsCount}`,
               ...(ctx.stats.myWorklogMinutes > 0
                 ? [
-                    `- My Time Logged: ${ctx.stats.myWorklogMinutes} min (${(ctx.stats.myWorklogMinutes / 60).toFixed(1)}h)`,
+                    `- My Time Logged (in period): ${ctx.stats.myWorklogMinutes} min (${(ctx.stats.myWorklogMinutes / 60).toFixed(1)}h)`,
                   ]
                 : []),
             ].join('\n')
@@ -144,14 +144,15 @@ export function buildPromptForMyTickets(
     [
       'Build a structured **Case Handling Report** covering this timeframe using these sections:',
       '1. **Executive Summary** (use the exact pre-computed metrics — do not recount or estimate)',
-      '2. **Resolved / Closed Cases**',
-      '3. **Escalations & Handoffs** (who cases were escalated/reassigned to and when)',
-      '4. **Open / Pending Cases & Blockers**',
-      '5. **Key Activity Highlights** (status transitions, comments, time logged, notable patterns)',
+      '2. **SLA Performance & Breaches** (compliance %, met vs. breached, and list every breached/at-risk case)',
+      '3. **Resolved / Closed Cases**',
+      '4. **Escalations & Handoffs** (who cases were escalated/reassigned to and when)',
+      '5. **Open / Pending Cases & Blockers**',
+      '6. **Key Activity Highlights** (status transitions, comments, time logged, notable patterns)',
     ].join('\n');
 
   return [
-    'You are an assistant building accurate Jira case handling reports from the user\'s complete Jira activity (assigned, resolved, escalated/reassigned, status-changed, and worklog-authored tickets).',
+    'You are an assistant building accurate Jira case handling reports from the user\'s complete Jira activity (assigned, resolved, escalated/reassigned, status-changed, SLA compliance, and worklog-authored tickets).',
     'Always cite the exact numbers from the "Pre-Computed Activity & Report Metrics" section when reporting counts.',
     'Format your response in clean Markdown (headings, bullet lists, and tables where helpful).',
     '',

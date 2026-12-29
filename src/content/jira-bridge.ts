@@ -12,6 +12,7 @@ import {
 import type {
   BackgroundToJiraMessage,
   CapturedHttpEntry,
+  ExportedImageFile,
   JiraCollectContextResponse,
   JiraCollectMyTicketsResponse,
   JiraDomFallback,
@@ -20,11 +21,13 @@ import type {
   JiraUserInfo,
   MyTicketAction,
   MyTicketComment,
+  MyTicketSla,
   MyTicketSummary,
   MyTicketWorklog,
   MyTicketsContext,
   MyTicketsStats,
   MyTicketsTimeframe,
+  SlaMetricSummary,
   TicketImageMeta,
   TicketImagePayload,
 } from '../shared/types';
@@ -413,7 +416,9 @@ interface RawSearchIssue {
         comment?: unknown;
       }>;
     };
+    attachment?: JiraAttachment[];
     timespent?: number | null;
+    [customField: string]: unknown;
   };
 }
 
@@ -429,10 +434,150 @@ function isSameJiraUser(a?: RawJiraUser | null, b?: JiraUserInfo): boolean {
   return false;
 }
 
+const REPORT_IMAGE_MAX_DIM = 1280;
+const REPORT_IMAGE_QUALITY = 0.72;
+
+function computeTimeframeCutoffIso(timeframe: MyTicketsTimeframe): string | null {
+  const daysMap: Record<MyTicketsTimeframe, number | null> = {
+    '7d': 7,
+    '30d': 30,
+    '90d': 90,
+    all: null,
+  };
+  const days = daysMap[timeframe];
+  if (days === null || days === undefined) return null;
+  return new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
+}
+
+function isOnOrAfterCutoff(ts: string | undefined, cutoffIso: string | null): boolean {
+  if (!cutoffIso) return true;
+  if (!ts) return false;
+  const tMs = Date.parse(ts);
+  const cMs = Date.parse(cutoffIso);
+  if (Number.isNaN(tMs) || Number.isNaN(cMs)) return true;
+  return tMs >= cMs;
+}
+
+function isResolvedIssue(summary: Pick<MyTicketSummary, 'status' | 'resolvedAt' | 'resolution'>): boolean {
+  const statusLower = summary.status.toLowerCase();
+  return (
+    Boolean(summary.resolvedAt) ||
+    Boolean(summary.resolution) ||
+    /\b(resolved|closed|done|archived|completed)\b/.test(statusLower)
+  );
+}
+
+function sanitizeFilenameSegment(name: string): string {
+  const base = name.replace(/\.[^.]+$/, '');
+  const cleaned = base
+    .replace(/[^a-zA-Z0-9._-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '');
+  return (cleaned || 'image').slice(0, 40);
+}
+
+async function compressImageForReport(
+  blob: Blob,
+  mimeType: string
+): Promise<{ dataUrl: string; ext: string; size: number }> {
+  const rawDataUrl = await blobToDataUrl(blob);
+  const lowerMime = (mimeType || blob.type || 'image/jpeg').toLowerCase();
+
+  if (lowerMime.includes('svg')) {
+    return { dataUrl: rawDataUrl, ext: 'svg', size: blob.size };
+  }
+  if (lowerMime.includes('gif') && blob.size <= 512 * 1024) {
+    return { dataUrl: rawDataUrl, ext: 'gif', size: blob.size };
+  }
+
+  try {
+    const img = await loadImage(rawDataUrl);
+    const maxEdge = Math.max(img.width, img.height, 1);
+    const scale = Math.min(1, REPORT_IMAGE_MAX_DIM / maxEdge);
+    const w = Math.max(1, Math.round(img.width * scale));
+    const h = Math.max(1, Math.round(img.height * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(img, 0, 0, w, h);
+      const dataUrl = canvas.toDataURL('image/jpeg', REPORT_IMAGE_QUALITY);
+      const size = Math.round((dataUrl.length * 3) / 4);
+      return { dataUrl, ext: 'jpg', size };
+    }
+  } catch {
+    // Fallback to raw dataUrl if canvas processing fails
+  }
+
+  const fallbackExt = lowerMime.split('/')[1]?.split(';')[0] || 'png';
+  return { dataUrl: rawDataUrl, ext: fallbackExt, size: blob.size };
+}
+
+interface RawSlaCycle {
+  breached?: boolean;
+  paused?: boolean;
+  goalDuration?: { friendly?: string };
+  elapsedTime?: { friendly?: string };
+  remainingTime?: { friendly?: string };
+}
+
+interface RawSlaField {
+  name?: string;
+  completedCycles?: RawSlaCycle[];
+  ongoingCycle?: RawSlaCycle | null;
+}
+
+function parseSlaObject(raw: unknown): MyTicketSla | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as RawSlaField;
+  if (typeof obj.name !== 'string' || !obj.name.trim()) return null;
+
+  const hasOngoing = obj.ongoingCycle && typeof obj.ongoingCycle === 'object';
+  const completed = Array.isArray(obj.completedCycles) ? obj.completedCycles : [];
+  if (!hasOngoing && completed.length === 0) return null;
+
+  if (hasOngoing) {
+    const cycle = obj.ongoingCycle!;
+    const breached = Boolean(cycle.breached);
+    const paused = Boolean(cycle.paused);
+    return {
+      name: obj.name.trim(),
+      status: breached ? 'ongoing_breached' : paused ? 'ongoing_paused' : 'ongoing_ok',
+      breached,
+      paused: paused || undefined,
+      goal: cycle.goalDuration?.friendly,
+      elapsed: cycle.elapsedTime?.friendly,
+      remaining: cycle.remainingTime?.friendly,
+    };
+  }
+
+  const latest = completed[completed.length - 1];
+  const breached = Boolean(latest.breached);
+  return {
+    name: obj.name.trim(),
+    status: breached ? 'breached' : 'met',
+    breached,
+    goal: latest.goalDuration?.friendly,
+    elapsed: latest.elapsedTime?.friendly,
+    remaining: latest.remainingTime?.friendly,
+  };
+}
+
+interface MappedIssueResult {
+  summary: MyTicketSummary;
+  hadActivityInPeriod: boolean;
+  imageAttachments: JiraAttachment[];
+}
+
 function mapRawIssueToSummary(
   issue: RawSearchIssue,
-  currentUser?: JiraUserInfo
-): MyTicketSummary | null {
+  currentUser: JiraUserInfo | undefined,
+  cutoffIso: string | null,
+  slaFieldIds: string[] = []
+): MappedIssueResult | null {
   if (!issue.key) return null;
   const f = issue.fields ?? {};
   const descText = adfToPlainText(f.description).replace(/\s+/g, ' ').trim();
@@ -445,9 +590,13 @@ function mapRawIssueToSummary(
     ? `${lastCommentObj?.author?.displayName ?? 'User'} (${(lastCommentObj?.created ?? '').slice(0, 10)}): ${lastCommentText.slice(0, 500)}`
     : undefined;
 
-  // User's own comments (full untruncated text for report export)
+  // User's own comments — strictly filtered to the active timeframe
   const myCommentsRaw = currentUser
-    ? comments.filter((c) => isSameJiraUser(c.author, currentUser))
+    ? comments.filter(
+        (c) =>
+          isSameJiraUser(c.author, currentUser) &&
+          isOnOrAfterCutoff(c.created, cutoffIso)
+      )
     : [];
   const myComments: MyTicketComment[] = [];
   for (const c of myCommentsRaw) {
@@ -464,12 +613,16 @@ function mapRawIssueToSummary(
     ? `(${lastMyCommentObj.date.slice(0, 10)}) ${lastMyCommentObj.body.slice(0, 220)}`
     : undefined;
 
-  // User's own worklogs (full details)
+  // User's own worklogs — strictly filtered to the active timeframe
   const worklogs = Array.isArray(f.worklog?.worklogs) ? f.worklog.worklogs : [];
   const myWorklogs: MyTicketWorklog[] = [];
   let myTimeSpentSeconds = 0;
   for (const wl of worklogs) {
-    if (isSameJiraUser(wl.author, currentUser) && typeof wl.timeSpentSeconds === 'number') {
+    if (
+      isSameJiraUser(wl.author, currentUser) &&
+      typeof wl.timeSpentSeconds === 'number' &&
+      isOnOrAfterCutoff(wl.started, cutoffIso)
+    ) {
       myTimeSpentSeconds += wl.timeSpentSeconds;
       const wlComment = adfToPlainText(wl.comment).replace(/\s+/g, ' ').trim();
       myWorklogs.push({
@@ -485,7 +638,7 @@ function mapRawIssueToSummary(
     ? isSameJiraUser(f.assignee, currentUser)
     : undefined;
 
-  // Changelog actions performed by current user (status transitions, escalations/handoffs, priority, resolution)
+  // Changelog actions performed by current user — strictly filtered to the active timeframe
   const histories = Array.isArray(issue.changelog?.histories)
     ? [...issue.changelog.histories]
     : [];
@@ -494,10 +647,13 @@ function mapRawIssueToSummary(
   const myActionsAll: MyTicketAction[] = [];
   let escalatedTo: string | undefined;
   let escalatedAt: string | undefined;
+  let hadEscalationInPeriod = false;
 
   for (const h of histories) {
-    const items = Array.isArray(h.items) ? h.items : [];
     const date = h.created ?? '';
+    if (!isOnOrAfterCutoff(date, cutoffIso)) continue;
+
+    const items = Array.isArray(h.items) ? h.items : [];
     const authoredByMe = isSameJiraUser(h.author, currentUser);
 
     for (const item of items) {
@@ -505,7 +661,7 @@ function mapRawIssueToSummary(
       const fromVal = item.fromString ?? 'Unassigned';
       const toVal = item.toString ?? 'Unassigned';
 
-      // Track escalation / handoff away from current user (whether performed by me or reassigned away by a lead)
+      // Track escalation / handoff away from current user (within active timeframe)
       if (field === 'assignee' && currentUser) {
         const myId = currentUser.accountId;
         const myName = currentUser.displayName?.toLowerCase();
@@ -519,6 +675,7 @@ function mapRawIssueToSummary(
         if (fromIsMe && !toIsMe && item.toString) {
           escalatedTo = item.toString;
           escalatedAt = date;
+          hadEscalationInPeriod = true;
           if (authoredByMe) {
             myActionsAll.push({
               date,
@@ -531,6 +688,7 @@ function mapRawIssueToSummary(
         if (authoredByMe && !toIsMe && item.toString) {
           escalatedTo = item.toString;
           escalatedAt = date;
+          hadEscalationInPeriod = true;
           myActionsAll.push({
             date,
             type: 'escalation',
@@ -564,16 +722,33 @@ function mapRawIssueToSummary(
     }
   }
 
-  // If currently reassigned to me, clear stale escalation flag
+  // If currently assigned to me, clear stale escalation flag
   if (isAssignedToMe) {
     escalatedTo = undefined;
     escalatedAt = undefined;
   }
 
-  // Keep ALL actions (zero truncation for report export)
-  const myActions = myActionsAll;
+  // Extract JSM SLAs from discovered SLA custom fields (or any field shaped like an SLA object)
+  const slas: MyTicketSla[] = [];
+  const seenSlaNames = new Set<string>();
+  const checkedKeys = new Set<string>(slaFieldIds);
+  for (const key of slaFieldIds) {
+    const parsed = parseSlaObject(f[key]);
+    if (parsed && !seenSlaNames.has(parsed.name)) {
+      seenSlaNames.add(parsed.name);
+      slas.push(parsed);
+    }
+  }
+  for (const [key, val] of Object.entries(f)) {
+    if (checkedKeys.has(key) || !key.startsWith('customfield_')) continue;
+    const parsed = parseSlaObject(val);
+    if (parsed && !seenSlaNames.has(parsed.name)) {
+      seenSlaNames.add(parsed.name);
+      slas.push(parsed);
+    }
+  }
 
-  return {
+  const summary: MyTicketSummary = {
     key: issue.key,
     summary: f.summary ?? '(No summary)',
     status: f.status?.name ?? 'Unknown',
@@ -598,20 +773,45 @@ function mapRawIssueToSummary(
     myComments: myComments.length > 0 ? myComments : undefined,
     myTimeSpentSeconds,
     myWorklogs: myWorklogs.length > 0 ? myWorklogs : undefined,
-    myActions: myActions.length > 0 ? myActions : undefined,
+    myActions: myActionsAll.length > 0 ? myActionsAll : undefined,
+    slas: slas.length > 0 ? slas : undefined,
   };
+
+  const resolved = isResolvedIssue(summary);
+  const hadActivityInPeriod =
+    !cutoffIso ||
+    (isAssignedToMe === true && !resolved) ||
+    (isAssignedToMe === true && isOnOrAfterCutoff(summary.resolvedAt, cutoffIso)) ||
+    (isAssignedToMe === true && isOnOrAfterCutoff(summary.created, cutoffIso)) ||
+    myCommentsRaw.length > 0 ||
+    myWorklogs.length > 0 ||
+    myActionsAll.length > 0 ||
+    hadEscalationInPeriod;
+
+  const imageAttachments = (Array.isArray(f.attachment) ? f.attachment : []).filter(
+    (att) => Boolean(att.content && att.mimeType?.toLowerCase().startsWith('image/'))
+  );
+
+  return { summary, hadActivityInPeriod, imageAttachments };
 }
 
-function buildMyTicketsStats(tickets: MyTicketSummary[]): MyTicketsStats {
+function buildMyTicketsStats(
+  tickets: MyTicketSummary[],
+  imagesCount: number
+): MyTicketsStats {
   const stats: MyTicketsStats = {
     totalTouched: tickets.length,
     currentlyAssigned: 0,
+    openAssignedToMe: 0,
+    resolvedAssignedToMe: 0,
     resolvedCount: 0,
     openCount: 0,
     escalatedOrReassignedCount: 0,
+    contributedOtherCount: 0,
     myCommentsCount: 0,
     myTransitionsCount: 0,
     myWorklogMinutes: 0,
+    imagesCount,
     escalatedToBreakdown: {},
     byStatus: {},
     byPriority: {},
@@ -621,23 +821,28 @@ function buildMyTicketsStats(tickets: MyTicketSummary[]): MyTicketsStats {
 
   let totalSeconds = 0;
   for (const t of tickets) {
-    if (t.isAssignedToMe) stats.currentlyAssigned++;
-
-    const statusLower = t.status.toLowerCase();
-    const isResolved =
-      Boolean(t.resolvedAt) ||
-      Boolean(t.resolution) ||
-      /\b(resolved|closed|done|archived|completed)\b/.test(statusLower);
-    if (isResolved) {
+    const resolved = isResolvedIssue(t);
+    if (resolved) {
       stats.resolvedCount++;
     } else {
       stats.openCount++;
     }
 
-    if (t.escalatedTo) {
+    // Mutually exclusive buckets that always sum exactly to totalTouched:
+    // openAssignedToMe + resolvedAssignedToMe + escalatedOrReassignedCount + contributedOtherCount === totalTouched
+    if (t.isAssignedToMe) {
+      stats.currentlyAssigned++;
+      if (resolved) {
+        stats.resolvedAssignedToMe++;
+      } else {
+        stats.openAssignedToMe++;
+      }
+    } else if (t.escalatedTo) {
       stats.escalatedOrReassignedCount++;
       stats.escalatedToBreakdown[t.escalatedTo] =
         (stats.escalatedToBreakdown[t.escalatedTo] ?? 0) + 1;
+    } else {
+      stats.contributedOtherCount++;
     }
 
     stats.myCommentsCount += t.myCommentCount ?? 0;
@@ -654,6 +859,27 @@ function buildMyTicketsStats(tickets: MyTicketSummary[]): MyTicketsStats {
     }
     if (t.issueType) {
       stats.byIssueType[t.issueType] = (stats.byIssueType[t.issueType] ?? 0) + 1;
+    }
+
+    if (t.slas && t.slas.length > 0) {
+      if (!stats.slaSummary) stats.slaSummary = {};
+      for (const sla of t.slas) {
+        if (!stats.slaSummary[sla.name]) {
+          stats.slaSummary[sla.name] = {
+            met: 0,
+            breached: 0,
+            ongoingOk: 0,
+            ongoingBreached: 0,
+            paused: 0,
+          };
+        }
+        const bucket: SlaMetricSummary = stats.slaSummary[sla.name];
+        if (sla.status === 'met') bucket.met++;
+        else if (sla.status === 'breached') bucket.breached++;
+        else if (sla.status === 'ongoing_breached') bucket.ongoingBreached++;
+        else if (sla.status === 'ongoing_paused') bucket.paused++;
+        else bucket.ongoingOk++;
+      }
     }
   }
 
@@ -692,7 +918,11 @@ async function collectMyTickets(
 ): Promise<JiraCollectMyTicketsResponse> {
   const origin = window.location.origin;
 
-  const myselfData = await fetchJsonSafe(`${origin}/rest/api/3/myself`);
+  const [myselfData, allFieldsData] = await Promise.all([
+    fetchJsonSafe(`${origin}/rest/api/3/myself`),
+    fetchJsonSafe(`${origin}/rest/api/3/field`),
+  ]);
+
   let currentUser: JiraUserInfo | undefined;
   if (myselfData && typeof myselfData === 'object') {
     const m = myselfData as JiraUserInfo;
@@ -703,7 +933,25 @@ async function collectMyTickets(
     };
   }
 
+  // Discover JSM SLA custom field IDs automatically so we fetch SLAs in 1 search call
+  const slaFieldIds: string[] = [];
+  if (Array.isArray(allFieldsData)) {
+    for (const fld of allFieldsData) {
+      if (!fld || typeof fld !== 'object') continue;
+      const fObj = fld as { id?: string; schema?: { custom?: string } };
+      const custom = (fObj.schema?.custom ?? '').toLowerCase();
+      if (
+        typeof fObj.id === 'string' &&
+        (custom.includes('sd-sla-field') ||
+          (fObj.id.startsWith('customfield_') && custom.includes('sla')))
+      ) {
+        slaFieldIds.push(fObj.id);
+      }
+    }
+  }
+
   const jqlCandidates = buildMyTicketsJqlCandidates(timeframe);
+  const cutoffIso = computeTimeframeCutoffIso(timeframe);
   const fields = [
     'summary',
     'status',
@@ -721,21 +969,24 @@ async function collectMyTickets(
     'description',
     'comment',
     'worklog',
+    'attachment',
     'timespent',
+    ...slaFieldIds,
   ];
 
-  let collected: MyTicketSummary[] = [];
+  let mappedResults: MappedIssueResult[] = [];
   let totalCount = 0;
+  let jqlUsed = '';
 
   for (const jql of jqlCandidates) {
-    collected = [];
+    mappedResults = [];
     totalCount = 0;
     let usedModernEndpoint = true;
     let jqlRejected = false;
 
     // Try modern Jira Cloud /rest/api/3/search/jql endpoint with nextPageToken pagination
     let nextPageToken: string | undefined;
-    for (let page = 0; page < MAX_MY_TICKETS_PAGES && collected.length < maxTickets; page++) {
+    for (let page = 0; page < MAX_MY_TICKETS_PAGES && mappedResults.length < maxTickets; page++) {
       let res: Response;
       try {
         res = await fetch(`${origin}/rest/api/3/search/jql`, {
@@ -749,7 +1000,7 @@ async function collectMyTickets(
             jql,
             fields,
             expand: 'changelog',
-            maxResults: Math.min(100, maxTickets - collected.length),
+            maxResults: Math.min(100, maxTickets - mappedResults.length),
             ...(nextPageToken ? { nextPageToken } : {}),
           }),
         });
@@ -778,10 +1029,10 @@ async function collectMyTickets(
       };
       const issues = Array.isArray(data.issues) ? data.issues : [];
       for (const issue of issues) {
-        const mapped = mapRawIssueToSummary(issue, currentUser);
-        if (mapped) collected.push(mapped);
+        const mapped = mapRawIssueToSummary(issue, currentUser, cutoffIso, slaFieldIds);
+        if (mapped) mappedResults.push(mapped);
       }
-      totalCount = typeof data.total === 'number' ? data.total : collected.length;
+      totalCount = typeof data.total === 'number' ? data.total : mappedResults.length;
       nextPageToken = data.nextPageToken;
       if (data.isLast || !nextPageToken || issues.length === 0) {
         break;
@@ -793,8 +1044,8 @@ async function collectMyTickets(
     // Fallback to legacy /rest/api/3/search with startAt pagination if modern endpoint unavailable
     if (!usedModernEndpoint) {
       let startAt = 0;
-      for (let page = 0; page < MAX_MY_TICKETS_PAGES && collected.length < maxTickets; page++) {
-        const url = `${origin}/rest/api/3/search?jql=${encodeURIComponent(jql)}&startAt=${startAt}&maxResults=${Math.min(100, maxTickets - collected.length)}&expand=changelog&fields=${encodeURIComponent(fields.join(','))}`;
+      for (let page = 0; page < MAX_MY_TICKETS_PAGES && mappedResults.length < maxTickets; page++) {
+        const url = `${origin}/rest/api/3/search?jql=${encodeURIComponent(jql)}&startAt=${startAt}&maxResults=${Math.min(100, maxTickets - mappedResults.length)}&expand=changelog&fields=${encodeURIComponent(fields.join(','))}`;
         const res = await fetch(url, {
           credentials: 'include',
           headers: { Accept: 'application/json' },
@@ -812,10 +1063,10 @@ async function collectMyTickets(
         };
         const issues = Array.isArray(data.issues) ? data.issues : [];
         for (const issue of issues) {
-          const mapped = mapRawIssueToSummary(issue, currentUser);
-          if (mapped) collected.push(mapped);
+          const mapped = mapRawIssueToSummary(issue, currentUser, cutoffIso, slaFieldIds);
+          if (mapped) mappedResults.push(mapped);
         }
-        totalCount = typeof data.total === 'number' ? data.total : collected.length;
+        totalCount = typeof data.total === 'number' ? data.total : mappedResults.length;
         startAt += issues.length;
         if (issues.length === 0 || startAt >= totalCount) {
           break;
@@ -823,21 +1074,120 @@ async function collectMyTickets(
       }
     }
 
-    if (!jqlRejected) break;
+    if (!jqlRejected) {
+      jqlUsed = jql;
+      break;
+    }
   }
 
-  const stats = buildMyTicketsStats(collected);
+  // Strictly drop stale tickets that had zero activity from the user in the chosen timeframe
+  const activeResults = cutoffIso
+    ? mappedResults.filter((r) => r.hadActivityInPeriod)
+    : mappedResults;
+
+  // Fallback: fetch JSM SLA endpoint for any tickets missing SLA fields (e.g. if /field was restricted)
+  const ticketsMissingSla = activeResults.filter(
+    (r) => !r.summary.slas || r.summary.slas.length === 0
+  );
+  if (ticketsMissingSla.length > 0 && slaFieldIds.length === 0) {
+    const SLA_CONCURRENCY = 6;
+    for (let i = 0; i < ticketsMissingSla.length; i += SLA_CONCURRENCY) {
+      const batch = ticketsMissingSla.slice(i, i + SLA_CONCURRENCY);
+      await Promise.all(
+        batch.map(async (item) => {
+          const data = (await fetchJsonSafe(
+            `${origin}/rest/servicedeskapi/request/${encodeURIComponent(item.summary.key)}/sla`
+          )) as { values?: unknown[] } | undefined;
+          if (!data || !Array.isArray(data.values)) return;
+          const parsedSlas: MyTicketSla[] = [];
+          for (const val of data.values) {
+            const parsed = parseSlaObject(val);
+            if (parsed) parsedSlas.push(parsed);
+          }
+          if (parsedSlas.length > 0) {
+            item.summary.slas = parsedSlas;
+          }
+        })
+      );
+    }
+  }
+
+  // Fetch & compress all image attachments across kept tickets (concurrency limit: 6)
+  const imageTasks: Array<{
+    ticket: MyTicketSummary;
+    url: string;
+    path: string;
+    mimeType: string;
+  }> = [];
+
+  for (const item of activeResults) {
+    item.imageAttachments.forEach((att, idx) => {
+      if (!att.content) return;
+      const safeName = sanitizeFilenameSegment(att.filename || `img-${idx + 1}`);
+      const num = String(idx + 1).padStart(2, '0');
+      const mimeType = att.mimeType || 'image/png';
+      const initialExt = mimeType.toLowerCase().includes('svg')
+        ? 'svg'
+        : mimeType.toLowerCase().includes('gif')
+          ? 'gif'
+          : 'jpg';
+      imageTasks.push({
+        ticket: item.summary,
+        url: att.content,
+        path: `images/${item.summary.key}/${num}-${safeName}.${initialExt}`,
+        mimeType,
+      });
+    });
+  }
+
+  const exportedImages: ExportedImageFile[] = [];
+  const CONCURRENCY = 6;
+  for (let i = 0; i < imageTasks.length; i += CONCURRENCY) {
+    const batch = imageTasks.slice(i, i + CONCURRENCY);
+    await Promise.all(
+      batch.map(async (task) => {
+        try {
+          const res = await fetch(task.url, { credentials: 'include' });
+          if (!res.ok) return;
+          const blob = await res.blob();
+          const compressed = await compressImageForReport(blob, task.mimeType);
+          const finalPath = task.path.replace(/\.[^.]+$/, `.${compressed.ext}`);
+          exportedImages.push({
+            path: finalPath,
+            dataUrl: compressed.dataUrl,
+            size: compressed.size,
+          });
+          if (!task.ticket.imagePaths) task.ticket.imagePaths = [];
+          task.ticket.imagePaths.push(finalPath);
+        } catch {
+          // Skip unreachable attachment safely without failing the report export
+        }
+      })
+    );
+  }
+
+  // Sort imagePaths deterministically for clean Markdown output
+  const collected = activeResults.map((r) => {
+    if (r.summary.imagePaths) {
+      r.summary.imagePaths.sort();
+    }
+    return r.summary;
+  });
+
+  const stats = buildMyTicketsStats(collected, exportedImages.length);
   const myTickets: MyTicketsContext = {
     siteOrigin: origin,
     timeframe,
+    jqlUsed,
+    cutoffIso: cutoffIso ?? undefined,
     currentUser,
-    totalCount: Math.max(totalCount, collected.length),
+    totalCount: Math.max(collected.length, cutoffIso ? collected.length : totalCount),
     capturedAt: Date.now(),
     stats,
     tickets: collected,
   };
 
-  return { ok: true, myTickets };
+  return { ok: true, myTickets, exportedImages };
 }
 
 async function collectTicketContext(lightweight = false): Promise<JiraCollectContextResponse> {

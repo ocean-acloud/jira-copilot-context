@@ -374,7 +374,7 @@ export function ActionPanel({
               </Select.Root>
             </div>
             <p className="text-[11px] leading-snug text-slate-600 dark:text-slate-400">
-              Exports every assigned, resolved, escalated &amp; worked case (untruncated, with full history, comments, worklogs &amp; KPIs) plus your prompt as a downloadable <code>.md</code> file.
+              Exports every case with activity in the selected timeframe (untruncated history, comments, worklogs &amp; KPIs) plus all compressed screenshots as a single <code>.zip</code> file.
             </p>
             <textarea
               rows={3}
@@ -405,7 +405,7 @@ export function ActionPanel({
               ) : (
                 <>
                   <Download className="h-3.5 w-3.5" />
-                  Download Report Data (.md)
+                  Download Report + Images (.zip)
                 </>
               )}
             </button>

@@ -736,6 +736,8 @@ export function formatMyTicketsContextForPrompt(
     `Site: ${ctx.siteOrigin}`,
     ...(ctx.currentUser?.displayName ? [`User: ${ctx.currentUser.displayName}`] : []),
     ...(ctx.timeframe ? [`Timeframe: ${TIMEFRAME_LABELS[ctx.timeframe] ?? ctx.timeframe}`] : []),
+    ...(ctx.cutoffIso ? [`Period Start (UTC): ${ctx.cutoffIso}`] : []),
+    ...(ctx.jqlUsed ? [`JQL Used: ${ctx.jqlUsed}`] : []),
     `Total Included: ${ctx.tickets.length} (of ${ctx.totalCount})`,
     `Captured At: ${new Date(ctx.capturedAt).toISOString()}`,
   ];
@@ -750,17 +752,32 @@ export function formatMyTicketsContextForPrompt(
   if (ctx.stats) {
     const s = ctx.stats;
     sections.push('### Pre-Computed Activity & Report Metrics (exact)');
-    sections.push(`- Total Cases Handled: ${s.totalTouched}`);
-    sections.push(`- Currently Assigned to Me: ${s.currentlyAssigned}`);
-    sections.push(`- Resolved / Closed: ${s.resolvedCount}`);
-    sections.push(`- Open / In Progress: ${s.openCount}`);
+    sections.push(`- Total Cases in Period: ${s.totalTouched}`);
+    sections.push(`- Open — Assigned to Me: ${s.openAssignedToMe}`);
+    sections.push(`- Resolved / Closed — Assigned to Me: ${s.resolvedAssignedToMe}`);
     sections.push(`- Escalated / Reassigned Away: ${s.escalatedOrReassignedCount}`);
     const escLine = formatBreakdownLine('Escalated To', s.escalatedToBreakdown);
     if (escLine) sections.push(escLine);
-    sections.push(`- My Comments Written: ${s.myCommentsCount}`);
-    sections.push(`- My Status Transitions: ${s.myTransitionsCount}`);
+    sections.push(`- Other Contributed (Not Assigned to Me): ${s.contributedOtherCount}`);
+    sections.push(`- My Comments (in period): ${s.myCommentsCount}`);
+    sections.push(`- My Status Transitions (in period): ${s.myTransitionsCount}`);
     if (s.myWorklogMinutes > 0) {
-      sections.push(`- My Time Logged: ${s.myWorklogMinutes} min (${(s.myWorklogMinutes / 60).toFixed(1)}h)`);
+      sections.push(`- My Time Logged (in period): ${s.myWorklogMinutes} min (${(s.myWorklogMinutes / 60).toFixed(1)}h)`);
+    }
+    if (s.imagesCount > 0) {
+      sections.push(`- Compressed Images Included: ${s.imagesCount}`);
+    }
+    if (s.slaSummary && Object.keys(s.slaSummary).length > 0) {
+      sections.push('- SLA Performance:');
+      for (const [name, m] of Object.entries(s.slaSummary).sort((a, b) => a[0].localeCompare(b[0]))) {
+        const completed = m.met + m.breached;
+        const pct = completed > 0 ? ` (${((m.met / completed) * 100).toFixed(1)}% met)` : '';
+        const parts = [`${m.met} met`, `${m.breached} breached`];
+        if (m.ongoingOk > 0) parts.push(`${m.ongoingOk} ongoing OK`);
+        if (m.ongoingBreached > 0) parts.push(`${m.ongoingBreached} ongoing breached`);
+        if (m.paused > 0) parts.push(`${m.paused} paused`);
+        sections.push(`  - ${name}: ${parts.join(', ')}${pct}`);
+      }
     }
     const statusLine = formatBreakdownLine('By Status', s.byStatus);
     if (statusLine) sections.push(statusLine);
@@ -853,6 +870,33 @@ export function formatMyTicketsContextForPrompt(
     }
     if (t.latestComment) {
       blockLines.push(`  Latest comment: ${t.latestComment}`);
+    }
+    if (t.slas && t.slas.length > 0) {
+      const slaParts = t.slas.map((sla) => {
+        const label =
+          sla.status === 'met'
+            ? 'MET'
+            : sla.status === 'breached'
+              ? 'BREACHED'
+              : sla.status === 'ongoing_breached'
+                ? 'ONGOING BREACHED'
+                : sla.status === 'ongoing_paused'
+                  ? 'PAUSED'
+                  : 'ONGOING OK';
+        const timing =
+          sla.elapsed && sla.goal
+            ? ` (${sla.elapsed} / ${sla.goal})`
+            : sla.remaining && sla.goal
+              ? ` (${sla.remaining} left / ${sla.goal})`
+              : sla.goal
+                ? ` (goal ${sla.goal})`
+                : '';
+        return `${sla.name}: ${label}${timing}`;
+      });
+      blockLines.push(`  SLAs: ${slaParts.join('; ')}`);
+    }
+    if (t.imagePaths && t.imagePaths.length > 0) {
+      blockLines.push(`  Images: ${t.imagePaths.join(', ')}`);
     }
 
     const block = blockLines.join('\n');

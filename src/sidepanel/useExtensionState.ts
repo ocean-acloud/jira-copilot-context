@@ -1,8 +1,14 @@
 import { useCallback, useEffect, useState } from 'react';
 import { DEFAULT_LOCK_STATE, DEFAULT_SETTINGS, STORAGE_KEYS } from '../shared/storage';
+import {
+  buildZip,
+  dataUrlToUint8Array,
+  textToUint8Array,
+} from '../shared/zip-builder';
 import type {
   CopilotStatus,
   EmailTemplateId,
+  ExportedImageFile,
   ExtensionSettings,
   ExtensionStateSnapshot,
   JiraTicketContext,
@@ -132,16 +138,37 @@ export function useExtensionState() {
       })) as {
         ok?: boolean;
         error?: string;
-        downloadFile?: { filename: string; content: string };
+        downloadBundle?: {
+          zipFilename: string;
+          mdFilename: string;
+          mdContent: string;
+          images: ExportedImageFile[];
+        };
       };
-      if (res?.ok && res.downloadFile) {
-        const blob = new Blob([res.downloadFile.content], {
-          type: 'text/markdown;charset=utf-8',
-        });
+      if (res?.ok && res.downloadBundle) {
+        const { zipFilename, mdFilename, mdContent, images } = res.downloadBundle;
+        let blob: Blob;
+        let downloadName: string;
+
+        if (images.length > 0) {
+          const zipBytes = buildZip([
+            { path: mdFilename, data: textToUint8Array(mdContent) },
+            ...images.map((img) => ({
+              path: img.path,
+              data: dataUrlToUint8Array(img.dataUrl),
+            })),
+          ]);
+          blob = new Blob([zipBytes as BlobPart], { type: 'application/zip' });
+          downloadName = zipFilename;
+        } else {
+          blob = new Blob([mdContent], { type: 'text/markdown;charset=utf-8' });
+          downloadName = mdFilename;
+        }
+
         const url = URL.createObjectURL(blob);
         const anchor = document.createElement('a');
         anchor.href = url;
-        anchor.download = res.downloadFile.filename;
+        anchor.download = downloadName;
         document.body.appendChild(anchor);
         anchor.click();
         anchor.remove();
