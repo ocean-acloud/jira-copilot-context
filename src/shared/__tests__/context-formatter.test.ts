@@ -309,13 +309,14 @@ describe('formatMyTicketsContextForPrompt', () => {
     };
 
     const full = formatMyTicketsContextForPrompt(ctx, 10000);
-    expect(full).toContain('Total Included: 2 (of 2)');
+    expect(full).toContain('**Total Included:** 2 (of 2)');
     expect(full).toContain('Waiting for support: 1');
-    expect(full).toContain('MSS-2343');
-    expect(full).toContain('Alice (2026-12-28): Still failing.');
-    expect(full).toContain('MSS-2344');
+    expect(full).toContain('### MSS-2343 — VPN timeout issue');
+    expect(full).toContain('> Alice (2026-12-28): Still failing.');
+    expect(full).toContain('### MSS-2344 — Laptop onboarding setup');
+    expect(full).toContain('---');
 
-    const capped = formatMyTicketsContextForPrompt(ctx, 680);
+    const capped = formatMyTicketsContextForPrompt(ctx, 820);
     expect(capped).toContain('MSS-2343');
     expect(capped).toContain('truncated');
   });
@@ -402,19 +403,22 @@ describe('formatMyTicketsContextForPrompt', () => {
     };
 
     const output = formatMyTicketsContextForPrompt(ctx, 10000);
-    expect(output).toContain('User: Ocean Nguyen');
-    expect(output).toContain('Timeframe: Last 30 days');
+    expect(output).toContain('**User:** Ocean Nguyen');
+    expect(output).toContain('**Timeframe:** Last 30 days');
     expect(output).toContain('Pre-Computed Activity & Report Metrics (exact)');
-    expect(output).toContain('Escalated / Reassigned Away: 1');
-    expect(output).toContain('Escalated To: Andy Koh (1)');
-    expect(output).toContain('My Time Logged (in period): 90 min (1.5h)');
-    expect(output).toContain('Compressed Images Included: 1');
-    expect(output).toContain('Time to first response: 14 met, 1 breached (93.3% met)');
-    expect(output).toContain('SLAs: Time to first response: MET (10m / 4h); Time to resolution: BREACHED (9h / 8h)');
-    expect(output).toContain('Escalated -> Andy Koh (2026-12-27)');
-    expect(output).toContain('Reassigned Ocean Nguyen -> Andy Koh');
-    expect(output).toContain('My comments (2): (2026-12-27) Escalated for on-site check.');
-    expect(output).toContain('My time logged: 60 min');
+    expect(output).toContain('| Escalated / Reassigned Away | 1 |');
+    expect(output).toContain('**Escalated To:** Andy Koh (1)');
+    expect(output).toContain('| My Time Logged (in period) | 90 min (1.5h) |');
+    expect(output).toContain('| Compressed Images Included | 1 |');
+    expect(output).toContain('| Time to first response | 14 | 1 | 0 | 0 | 0 | 93.3% |');
+    expect(output).toContain('### MSS-2387 — Shared drive Error 67');
+    expect(output).toContain('Time to first response: **MET** (10m / 4h) · Time to resolution: **BREACHED** (9h / 8h)');
+    expect(output).toContain('**Role:** Escalated -> Andy Koh (2026-12-27)');
+    expect(output).toContain('- `2026-12-27` — Reassigned Ocean Nguyen -> Andy Koh');
+    expect(output).toContain('#### My Comments (2)');
+    expect(output).toContain('> (2026-12-27) Escalated for on-site check.');
+    expect(output).toContain('#### My Time Logged');
+    expect(output).toContain('**60 min**');
   });
 });
 
@@ -625,7 +629,7 @@ describe('markdownToProseMirrorHtml & buildInternalNotePrompt', () => {
     expect(output).not.toContain('truncated');
     expect(output).toContain('First reply with full details.');
     expect(output).toContain('Follow-up confirming fix.');
-    expect(output).toContain('45 min: Investigated logs');
+    expect(output).toContain('**45 min**: Investigated logs');
     expect(output).toContain('Status Step 0 -> Step 1');
     expect(output).toContain('Status Step 11 -> Step 12');
   });

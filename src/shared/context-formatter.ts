@@ -719,13 +719,22 @@ const TIMEFRAME_LABELS: Record<string, string> = {
 function formatBreakdownLine(title: string, record: Record<string, number>): string | null {
   const entries = Object.entries(record).sort((a, b) => b[1] - a[1]);
   if (entries.length === 0) return null;
-  return `- ${title}: ${entries.map(([k, v]) => `${k} (${v})`).join(', ')}`;
+  return `- **${title}:** ${entries.map(([k, v]) => `${k} (${v})`).join(', ')}`;
+}
+
+function asBlockquote(text: string): string {
+  return text
+    .replace(/\r\n/g, '\n')
+    .trim()
+    .split('\n')
+    .map((line) => (line.trim() ? `> ${line}` : '>'))
+    .join('\n');
 }
 
 /**
  * Formats a portfolio of the current user's Jira activity (assigned, escalated,
- * resolved, status-changed, and worklog-authored tickets + changelog actions +
- * exact pre-computed report KPIs) into a structured prompt block within `maxChars`.
+ * resolved, status-changed, SLA performance, and worklog-authored tickets +
+ * changelog actions + exact pre-computed report KPIs) into clean, readable Markdown.
  */
 export function formatMyTicketsContextForPrompt(
   ctx: MyTicketsContext,
@@ -733,13 +742,14 @@ export function formatMyTicketsContextForPrompt(
 ): string {
   const headerLines = [
     '## My Jira Activity & Cases',
-    `Site: ${ctx.siteOrigin}`,
-    ...(ctx.currentUser?.displayName ? [`User: ${ctx.currentUser.displayName}`] : []),
-    ...(ctx.timeframe ? [`Timeframe: ${TIMEFRAME_LABELS[ctx.timeframe] ?? ctx.timeframe}`] : []),
-    ...(ctx.cutoffIso ? [`Period Start (UTC): ${ctx.cutoffIso}`] : []),
-    ...(ctx.jqlUsed ? [`JQL Used: ${ctx.jqlUsed}`] : []),
-    `Total Included: ${ctx.tickets.length} (of ${ctx.totalCount})`,
-    `Captured At: ${new Date(ctx.capturedAt).toISOString()}`,
+    '',
+    `- **Site:** ${ctx.siteOrigin}`,
+    ...(ctx.currentUser?.displayName ? [`- **User:** ${ctx.currentUser.displayName}`] : []),
+    ...(ctx.timeframe ? [`- **Timeframe:** ${TIMEFRAME_LABELS[ctx.timeframe] ?? ctx.timeframe}`] : []),
+    ...(ctx.cutoffIso ? [`- **Period Start (UTC):** ${ctx.cutoffIso}`] : []),
+    ...(ctx.jqlUsed ? [`- **JQL Used:** \`${ctx.jqlUsed}\``] : []),
+    `- **Total Included:** ${ctx.tickets.length} (of ${ctx.totalCount})`,
+    `- **Captured At:** ${new Date(ctx.capturedAt).toISOString()}`,
   ];
   const header = headerLines.join('\n');
 
@@ -751,43 +761,47 @@ export function formatMyTicketsContextForPrompt(
 
   if (ctx.stats) {
     const s = ctx.stats;
-    sections.push('### Pre-Computed Activity & Report Metrics (exact)');
-    sections.push(`- Total Cases in Period: ${s.totalTouched}`);
-    sections.push(`- Open — Assigned to Me: ${s.openAssignedToMe}`);
-    sections.push(`- Resolved / Closed — Assigned to Me: ${s.resolvedAssignedToMe}`);
-    sections.push(`- Escalated / Reassigned Away: ${s.escalatedOrReassignedCount}`);
-    const escLine = formatBreakdownLine('Escalated To', s.escalatedToBreakdown);
-    if (escLine) sections.push(escLine);
-    sections.push(`- Other Contributed (Not Assigned to Me): ${s.contributedOtherCount}`);
-    sections.push(`- My Comments (in period): ${s.myCommentsCount}`);
-    sections.push(`- My Status Transitions (in period): ${s.myTransitionsCount}`);
+    sections.push('### Pre-Computed Activity & Report Metrics (exact)', '');
+    sections.push('| Metric | Value |');
+    sections.push('| --- | ---: |');
+    sections.push(`| Total Cases in Period | ${s.totalTouched} |`);
+    sections.push(`| Open — Assigned to Me | ${s.openAssignedToMe} |`);
+    sections.push(`| Resolved / Closed — Assigned to Me | ${s.resolvedAssignedToMe} |`);
+    sections.push(`| Escalated / Reassigned Away | ${s.escalatedOrReassignedCount} |`);
+    sections.push(`| Other Contributed (Not Assigned to Me) | ${s.contributedOtherCount} |`);
+    sections.push(`| My Comments (in period) | ${s.myCommentsCount} |`);
+    sections.push(`| My Status Transitions (in period) | ${s.myTransitionsCount} |`);
     if (s.myWorklogMinutes > 0) {
-      sections.push(`- My Time Logged (in period): ${s.myWorklogMinutes} min (${(s.myWorklogMinutes / 60).toFixed(1)}h)`);
+      sections.push(`| My Time Logged (in period) | ${s.myWorklogMinutes} min (${(s.myWorklogMinutes / 60).toFixed(1)}h) |`);
     }
     if (s.imagesCount > 0) {
-      sections.push(`- Compressed Images Included: ${s.imagesCount}`);
+      sections.push(`| Compressed Images Included | ${s.imagesCount} |`);
     }
+    sections.push('');
+
     if (s.slaSummary && Object.keys(s.slaSummary).length > 0) {
-      sections.push('- SLA Performance:');
+      sections.push('#### SLA Performance', '');
+      sections.push('| SLA Metric | Met | Breached | Ongoing OK | Ongoing Breached | Paused | Compliance |');
+      sections.push('| --- | ---: | ---: | ---: | ---: | ---: | ---: |');
       for (const [name, m] of Object.entries(s.slaSummary).sort((a, b) => a[0].localeCompare(b[0]))) {
         const completed = m.met + m.breached;
-        const pct = completed > 0 ? ` (${((m.met / completed) * 100).toFixed(1)}% met)` : '';
-        const parts = [`${m.met} met`, `${m.breached} breached`];
-        if (m.ongoingOk > 0) parts.push(`${m.ongoingOk} ongoing OK`);
-        if (m.ongoingBreached > 0) parts.push(`${m.ongoingBreached} ongoing breached`);
-        if (m.paused > 0) parts.push(`${m.paused} paused`);
-        sections.push(`  - ${name}: ${parts.join(', ')}${pct}`);
+        const pct = completed > 0 ? `${((m.met / completed) * 100).toFixed(1)}%` : '—';
+        sections.push(`| ${name} | ${m.met} | ${m.breached} | ${m.ongoingOk} | ${m.ongoingBreached} | ${m.paused} | ${pct} |`);
       }
+      sections.push('');
     }
-    const statusLine = formatBreakdownLine('By Status', s.byStatus);
-    if (statusLine) sections.push(statusLine);
-    const priorityLine = formatBreakdownLine('By Priority', s.byPriority);
-    if (priorityLine) sections.push(priorityLine);
-    const projectLine = formatBreakdownLine('By Project', s.byProject);
-    if (projectLine) sections.push(projectLine);
-    const typeLine = formatBreakdownLine('By Type', s.byIssueType);
-    if (typeLine) sections.push(typeLine);
-    sections.push('');
+
+    const breakdownLines = [
+      formatBreakdownLine('Escalated To', s.escalatedToBreakdown),
+      formatBreakdownLine('By Status', s.byStatus),
+      formatBreakdownLine('By Priority', s.byPriority),
+      formatBreakdownLine('By Project', s.byProject),
+      formatBreakdownLine('By Type', s.byIssueType),
+    ].filter((l): l is string => Boolean(l));
+
+    if (breakdownLines.length > 0) {
+      sections.push(...breakdownLines, '');
+    }
   } else {
     // Legacy/minimal fallback: group counts by status
     const statusCounts = new Map<string, number>();
@@ -799,10 +813,10 @@ export function formatMyTicketsContextForPrompt(
       .sort((a, b) => b[1] - a[1])
       .map(([status, n]) => `- ${status}: ${n}`)
       .join('\n');
-    sections.push('### Status Breakdown', overview, '');
+    sections.push('### Status Breakdown', '', overview, '');
   }
 
-  sections.push('### Tickets');
+  sections.push('---', '', '## Cases');
 
   const lines: string[] = [...sections];
   const unlimited = !Number.isFinite(maxChars) || maxChars <= 0;
@@ -817,60 +831,42 @@ export function formatMyTicketsContextForPrompt(
           ? 'Assigned'
           : '';
 
-    const metaParts = [
-      `**${t.key}**`,
-      roleTag,
-      t.status,
+    const blockLines: string[] = ['', `### ${t.key} — ${t.summary}`, ''];
+
+    if (roleTag) blockLines.push(`- **Role:** ${roleTag}`);
+    blockLines.push(`- **Status:** ${t.status}${t.resolution ? ` (Resolution: ${t.resolution})` : ''}`);
+
+    const priorityTypeParts = [
       t.priority ? `Priority: ${t.priority}` : '',
       t.issueType ? `Type: ${t.issueType}` : '',
       t.project ? `Project: ${t.project}` : '',
-      t.updated ? `Updated: ${t.updated.slice(0, 10)}` : '',
-      t.resolvedAt ? `Resolved: ${t.resolvedAt.slice(0, 10)}` : '',
-      t.dueDate ? `Due: ${t.dueDate}` : '',
     ].filter(Boolean);
+    if (priorityTypeParts.length > 0) {
+      blockLines.push(`- **Details:** ${priorityTypeParts.join(' · ')}`);
+    }
 
-    const blockLines = [`- ${metaParts.join(' | ')}`, `  Summary: ${t.summary}`];
-    if (t.reporter) blockLines.push(`  Reporter: ${t.reporter}`);
-    if (t.assignee && t.isAssignedToMe === false) {
-      blockLines.push(`  Current assignee: ${t.assignee}`);
+    const peopleParts = [
+      t.reporter ? `Reporter: ${t.reporter}` : '',
+      t.assignee && t.isAssignedToMe === false ? `Current Assignee: ${t.assignee}` : '',
+    ].filter(Boolean);
+    if (peopleParts.length > 0) {
+      blockLines.push(`- **People:** ${peopleParts.join(' · ')}`);
     }
-    if (t.resolution) blockLines.push(`  Resolution: ${t.resolution}`);
-    if (t.labels.length > 0) blockLines.push(`  Labels: ${t.labels.join(', ')}`);
-    if (t.myActions && t.myActions.length > 0) {
-      const compactActions = t.myActions
-        .map((a) => `${a.date.slice(0, 10)} ${a.detail}`)
-        .join('; ');
-      blockLines.push(`  My actions: ${compactActions}`);
+
+    const dateParts = [
+      t.created ? `Created ${t.created.slice(0, 10)}` : '',
+      t.updated ? `Updated ${t.updated.slice(0, 10)}` : '',
+      t.resolvedAt ? `Resolved ${t.resolvedAt.slice(0, 10)}` : '',
+      t.dueDate ? `Due ${t.dueDate}` : '',
+    ].filter(Boolean);
+    if (dateParts.length > 0) {
+      blockLines.push(`- **Dates:** ${dateParts.join(' · ')}`);
     }
-    if (t.myComments && t.myComments.length > 0) {
-      blockLines.push(`  My comments (${t.myComments.length}):`);
-      for (const c of t.myComments) {
-        blockLines.push(`    - (${c.date.slice(0, 10)}) ${c.body}`);
-      }
-    } else if (t.myCommentCount && t.myCommentCount > 0) {
-      blockLines.push(
-        t.lastMyComment
-          ? `  My comments (${t.myCommentCount}): ${t.lastMyComment}`
-          : `  My comments: ${t.myCommentCount}`
-      );
+
+    if (t.labels.length > 0) {
+      blockLines.push(`- **Labels:** ${t.labels.join(', ')}`);
     }
-    if (t.myWorklogs && t.myWorklogs.length > 0) {
-      const totalMin = Math.round((t.myTimeSpentSeconds ?? 0) / 60);
-      blockLines.push(`  My time logged (${totalMin} min):`);
-      for (const wl of t.myWorklogs) {
-        blockLines.push(
-          `    - (${wl.date.slice(0, 10)}) ${wl.minutes} min${wl.comment ? `: ${wl.comment}` : ''}`
-        );
-      }
-    } else if (t.myTimeSpentSeconds && t.myTimeSpentSeconds > 0) {
-      blockLines.push(`  My time logged: ${Math.round(t.myTimeSpentSeconds / 60)} min`);
-    }
-    if (t.descriptionPreview) {
-      blockLines.push(`  Description: ${t.descriptionPreview}`);
-    }
-    if (t.latestComment) {
-      blockLines.push(`  Latest comment: ${t.latestComment}`);
-    }
+
     if (t.slas && t.slas.length > 0) {
       const slaParts = t.slas.map((sla) => {
         const label =
@@ -891,13 +887,57 @@ export function formatMyTicketsContextForPrompt(
               : sla.goal
                 ? ` (goal ${sla.goal})`
                 : '';
-        return `${sla.name}: ${label}${timing}`;
+        return `${sla.name}: **${label}**${timing}`;
       });
-      blockLines.push(`  SLAs: ${slaParts.join('; ')}`);
+      blockLines.push(`- **SLAs:** ${slaParts.join(' · ')}`);
     }
+
     if (t.imagePaths && t.imagePaths.length > 0) {
-      blockLines.push(`  Images: ${t.imagePaths.join(', ')}`);
+      blockLines.push(`- **Images:** ${t.imagePaths.map((p) => `\`${p}\``).join(', ')}`);
     }
+
+    if (t.myActions && t.myActions.length > 0) {
+      blockLines.push('', `#### My Actions (${t.myActions.length})`);
+      for (const a of t.myActions) {
+        blockLines.push(`- \`${a.date.slice(0, 10)}\` — ${a.detail}`);
+      }
+    }
+
+    if (t.myComments && t.myComments.length > 0) {
+      blockLines.push('', `#### My Comments (${t.myComments.length})`);
+      for (const c of t.myComments) {
+        blockLines.push('', `**${c.date.slice(0, 10)}**`, '', asBlockquote(c.body));
+      }
+    } else if (t.myCommentCount && t.myCommentCount > 0) {
+      blockLines.push(
+        '',
+        t.lastMyComment
+          ? `#### My Comments (${t.myCommentCount})\n\n${asBlockquote(t.lastMyComment)}`
+          : `#### My Comments (${t.myCommentCount})`
+      );
+    }
+
+    if (t.myWorklogs && t.myWorklogs.length > 0) {
+      const totalMin = Math.round((t.myTimeSpentSeconds ?? 0) / 60);
+      blockLines.push('', `#### My Worklogs (${totalMin} min)`);
+      for (const wl of t.myWorklogs) {
+        blockLines.push(
+          `- \`${wl.date.slice(0, 10)}\` — **${wl.minutes} min**${wl.comment ? `: ${wl.comment}` : ''}`
+        );
+      }
+    } else if (t.myTimeSpentSeconds && t.myTimeSpentSeconds > 0) {
+      blockLines.push('', `#### My Time Logged`, `- **${Math.round(t.myTimeSpentSeconds / 60)} min**`);
+    }
+
+    if (t.descriptionPreview) {
+      blockLines.push('', '#### Description', '', asBlockquote(t.descriptionPreview));
+    }
+
+    if (t.latestComment) {
+      blockLines.push('', '#### Latest Comment', '', asBlockquote(t.latestComment));
+    }
+
+    blockLines.push('', '---');
 
     const block = blockLines.join('\n');
     if (!unlimited && currentLen + block.length + 2 > maxChars - 80) {

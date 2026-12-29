@@ -572,6 +572,33 @@ interface MappedIssueResult {
   imageAttachments: JiraAttachment[];
 }
 
+function unwrapSafeLinks(text: string): string {
+  return text.replace(
+    /https?:\/\/[a-z0-9.-]*safelinks\.protection\.outlook\.com\/?\?[^\s)>\]"']+/gi,
+    (match) => {
+      try {
+        const parsed = new URL(match);
+        const target = parsed.searchParams.get('url');
+        if (target) return target;
+      } catch {
+        // leave original if URL fails to parse
+      }
+      return match;
+    }
+  );
+}
+
+function cleanReadableText(raw: string): string {
+  if (!raw) return '';
+  return unwrapSafeLinks(raw)
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((line) => line.replace(/[ \t]+/g, ' ').trim())
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
 function mapRawIssueToSummary(
   issue: RawSearchIssue,
   currentUser: JiraUserInfo | undefined,
@@ -580,14 +607,14 @@ function mapRawIssueToSummary(
 ): MappedIssueResult | null {
   if (!issue.key) return null;
   const f = issue.fields ?? {};
-  const descText = adfToPlainText(f.description).replace(/\s+/g, ' ').trim();
+  const descText = cleanReadableText(adfToPlainText(f.description));
   const comments = Array.isArray(f.comment?.comments) ? f.comment.comments : [];
   const lastCommentObj = comments.length > 0 ? comments[comments.length - 1] : undefined;
   const lastCommentText = lastCommentObj
-    ? adfToPlainText(lastCommentObj.body).replace(/\s+/g, ' ').trim()
+    ? cleanReadableText(adfToPlainText(lastCommentObj.body))
     : '';
   const latestComment = lastCommentText
-    ? `${lastCommentObj?.author?.displayName ?? 'User'} (${(lastCommentObj?.created ?? '').slice(0, 10)}): ${lastCommentText.slice(0, 500)}`
+    ? `${lastCommentObj?.author?.displayName ?? 'User'} (${(lastCommentObj?.created ?? '').slice(0, 10)}):\n${lastCommentText.slice(0, 700)}`
     : undefined;
 
   // User's own comments — strictly filtered to the active timeframe
@@ -600,7 +627,7 @@ function mapRawIssueToSummary(
     : [];
   const myComments: MyTicketComment[] = [];
   for (const c of myCommentsRaw) {
-    const body = adfToPlainText(c.body).replace(/\s+/g, ' ').trim();
+    const body = cleanReadableText(adfToPlainText(c.body));
     if (!body) continue;
     myComments.push({
       date: c.created ?? '',
@@ -610,7 +637,7 @@ function mapRawIssueToSummary(
   }
   const lastMyCommentObj = myComments.length > 0 ? myComments[myComments.length - 1] : undefined;
   const lastMyComment = lastMyCommentObj
-    ? `(${lastMyCommentObj.date.slice(0, 10)}) ${lastMyCommentObj.body.slice(0, 220)}`
+    ? `(${lastMyCommentObj.date.slice(0, 10)}) ${lastMyCommentObj.body.slice(0, 260)}`
     : undefined;
 
   // User's own worklogs — strictly filtered to the active timeframe
@@ -624,7 +651,7 @@ function mapRawIssueToSummary(
       isOnOrAfterCutoff(wl.started, cutoffIso)
     ) {
       myTimeSpentSeconds += wl.timeSpentSeconds;
-      const wlComment = adfToPlainText(wl.comment).replace(/\s+/g, ' ').trim();
+      const wlComment = cleanReadableText(adfToPlainText(wl.comment));
       myWorklogs.push({
         date: wl.started ?? '',
         minutes: Math.round(wl.timeSpentSeconds / 60),
