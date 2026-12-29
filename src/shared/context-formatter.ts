@@ -611,10 +611,59 @@ function tryParseJsonObject(candidate: string): Record<string, string> | null {
   return null;
 }
 
+function unescapeJsonStringFragment(value: string): string {
+  return value.replace(/\\(n|r|t|"|\\)/g, (_m, ch: string) => {
+    switch (ch) {
+      case 'n':
+        return '\n';
+      case 'r':
+        return '\r';
+      case 't':
+        return '\t';
+      case '"':
+        return '"';
+      case '\\':
+        return '\\';
+      default:
+        return ch;
+    }
+  });
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Recovers individual string fields when Copilot returns truncated or slightly
+ * malformed JSON (e.g. missing closing quote or brace) so raw JSON never leaks
+ * into customer email templates.
+ */
+function extractJsonStringFields(
+  text: string,
+  expectedKeys: string[]
+): Record<string, string> | null {
+  const result: Record<string, string> = {};
+  for (const key of expectedKeys) {
+    if (!key) continue;
+    const re = new RegExp(`"${escapeRegExp(key)}"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)"?`);
+    const match = text.match(re);
+    if (match && match[1] !== undefined) {
+      const cleaned = unescapeJsonStringFragment(match[1])
+        .replace(/```\s*$/, '')
+        .trim();
+      if (cleaned) {
+        result[key] = cleaned;
+      }
+    }
+  }
+  return Object.keys(result).length > 0 ? result : null;
+}
+
 /**
  * Extracts structured email field key/value pairs from Copilot's reply.
  * Handles fenced ```json blocks, duplicate `{...}JSON{...}` DOM outputs,
- * literal newlines inside quoted strings, and plain-text fallback.
+ * literal newlines inside quoted strings, truncated JSON recovery, and plain-text fallback.
  */
 export function parseStructuredEmailResponse(
   responseText: string,
@@ -646,7 +695,11 @@ export function parseStructuredEmailResponse(
 
   if (firstValidObject) return firstValidObject;
 
-  // 3. Fallback: put cleaned plain-text reply into `body` (or first expected key)
+  // 3. Resilient field recovery for truncated/malformed JSON blocks
+  const recovered = extractJsonStringFields(trimmed, expectedKeys);
+  if (recovered) return recovered;
+
+  // 4. Fallback: put cleaned plain-text reply into `body` (or first expected key)
   const fallbackKey = expectedKeys.includes('body')
     ? 'body'
     : expectedKeys[0] ?? 'body';

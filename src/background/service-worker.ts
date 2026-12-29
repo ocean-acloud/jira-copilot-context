@@ -937,17 +937,26 @@ async function askCopilotFromServiceWorker(
 
     if (poll.streaming) everSawStreaming = true;
 
+    let textChangedThisPoll = false;
     if (poll.hasNewContent && poll.latestText) {
       sawNewContent = true;
       if (poll.latestText !== lastObservedText) {
         lastObservedText = poll.latestText;
         lastChangeAt = Date.now();
+        textChangedThisPoll = true;
       }
     }
 
     // Real DOM completion signal: post-response feedback action bar mounted on the
-    // new turn AND Stop/spinner is gone -> return IMMEDIATELY (0ms wait)!
-    if (sawNewContent && poll.hasCompletionBar && !poll.streaming && lastObservedText.length > 0) {
+    // new turn, Stop/spinner is gone, AND text did not change on this poll (prevents
+    // capturing mid-flush truncated JSON/text when the bar mounts on the final chunk).
+    if (
+      sawNewContent &&
+      poll.hasCompletionBar &&
+      !poll.streaming &&
+      !textChangedThisPoll &&
+      lastObservedText.length > 0
+    ) {
       addLog('sw', 'info', 'COPILOT_DONE_COMPLETION_BAR', {
         pollCount,
         elapsedMs,

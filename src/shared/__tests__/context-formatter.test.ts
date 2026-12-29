@@ -241,6 +241,28 @@ describe('parseStructuredEmailResponse', () => {
       probingOrResolution: '- Attempted remap\n- Escalated to Andy Koh',
     });
   });
+
+  it('recovers individual fields from truncated JSON without leaking raw fences or braces', () => {
+    const truncated = [
+      'json',
+      '```',
+      '{',
+      '"understanding": "- Word documents show generic icon.\\n- OneDrive files stay local.",',
+      '"probingOrResolution": "Word icon:\\n- Reset icon cache.',
+      '```',
+    ].join('\n');
+
+    const parsed = parseStructuredEmailResponse(truncated, [
+      'understanding',
+      'probingOrResolution',
+    ]);
+    expect(parsed).toEqual({
+      understanding: '- Word documents show generic icon.\n- OneDrive files stay local.',
+      probingOrResolution: 'Word icon:\n- Reset icon cache.',
+    });
+    expect(parsed?.understanding).not.toContain('{');
+    expect(parsed?.probingOrResolution).not.toContain('```');
+  });
 });
 
 describe('formatMyTicketsContextForPrompt', () => {
