@@ -1,7 +1,11 @@
 import {
+  FULL_CONTEXT_MAX_CHARS,
+  INLINE_CONTEXT_LIMIT,
   cleanCopilotResponseText,
   extractJiraIssueKey,
   extractMediaFileUuid,
+  formatMyTicketsContextForPrompt,
+  formatTicketContextForPrompt,
   markdownToProseMirrorHtml,
   parseStructuredEmailResponse,
 } from '../shared/context-formatter';
@@ -36,6 +40,7 @@ import {
 import type {
   ApiErrorResponse,
   ChatSessionState,
+  ContextFileAttachment,
   CopilotAskResponse,
   CopilotPingResponse,
   CopilotPollResponse,
@@ -827,6 +832,7 @@ async function askCopilotFromServiceWorker(
   jobId: string,
   prompt: string,
   images: TicketImagePayload[],
+  contextFile: ContextFileAttachment | undefined,
   startNewChat: boolean,
   signal: AbortSignal
 ): Promise<CopilotAskResponse> {
@@ -836,6 +842,7 @@ async function askCopilotFromServiceWorker(
     jobId,
     promptLen: prompt.length,
     imagesCount: images.length,
+    contextFileBytes: contextFile?.content.length ?? 0,
     startNewChat,
   });
 
@@ -847,6 +854,7 @@ async function askCopilotFromServiceWorker(
       jobId,
       prompt,
       images,
+      contextFile,
       startNewChat,
     },
     signal
@@ -855,6 +863,7 @@ async function askCopilotFromServiceWorker(
   addLog('copilot', submitRes?.ok ? 'info' : 'error', 'COPILOT_SUBMIT_RESULT', {
     ok: submitRes?.ok,
     imagesAttached: submitRes?.imagesAttached,
+    contextFileAttached: submitRes?.contextFileAttached,
     requiresLogin: submitRes?.requiresLogin,
     cancelled: submitRes?.cancelled,
     error: submitRes?.error,
@@ -1133,7 +1142,23 @@ async function handleRunPreset(
 
     let prompt: string;
     let images: TicketImagePayload[] = [];
+    let contextFile: ContextFileAttachment | undefined;
     let emailContext: JiraTicketContext | null = null;
+
+    const buildTicketContextFile = (ctx: JiraTicketContext): ContextFileAttachment | undefined => {
+      const fullText = formatTicketContextForPrompt(ctx, {
+        includeRawHttp: settings.includeRawHttp,
+        maxChars: FULL_CONTEXT_MAX_CHARS,
+      });
+      if (fullText.length > INLINE_CONTEXT_LIMIT) {
+        return {
+          filename: `jira-context-${ctx.issueKey ?? 'ticket'}.txt`,
+          content: fullText,
+          mimeType: 'text/plain',
+        };
+      }
+      return undefined;
+    };
 
     if (isInternalNote) {
       if (isFollowUp) {
@@ -1141,11 +1166,13 @@ async function handleRunPreset(
       } else {
         const extracted = await performExtractContext(tab.id!, lockRes.signal);
         images = extracted.images;
+        contextFile = buildTicketContextFile(extracted.context);
         prompt = buildInternalNotePrompt(
           extracted.context,
           settings,
           false,
-          message.customQuestion
+          message.customQuestion,
+          contextFile?.filename
         );
       }
     } else if (isEmailTemplate && selectedTemplate) {
@@ -1156,13 +1183,17 @@ async function handleRunPreset(
         const extracted = await performExtractContext(tab.id!, lockRes.signal);
         emailContext = extracted.context;
         images = extracted.images;
+        contextFile = buildTicketContextFile(extracted.context);
       }
       prompt = buildEmailTemplatePrompt(
         selectedTemplate.id,
         emailContext,
         settings,
         isFollowUp,
-        { includeProbing: message.includeProbing }
+        {
+          includeProbing: message.includeProbing,
+          attachedContextFilename: contextFile?.filename,
+        }
       );
     } else if (isFollowUp) {
       // Consecutive question on the exact same ticket/scope in the same Copilot chat:
@@ -1191,21 +1222,36 @@ async function handleRunPreset(
         );
       }
 
+      const fullMyText = formatMyTicketsContextForPrompt(
+        myTicketsRes.myTickets,
+        FULL_CONTEXT_MAX_CHARS
+      );
+      if (fullMyText.length > INLINE_CONTEXT_LIMIT) {
+        contextFile = {
+          filename: `jira-my-activity-${myTicketsTimeframe}.txt`,
+          content: fullMyText,
+          mimeType: 'text/plain',
+        };
+      }
+
       prompt = buildPromptForMyTickets(
         myTicketsRes.myTickets,
         settings,
-        message.customQuestion
+        message.customQuestion,
+        contextFile?.filename
       );
     } else {
       // First turn for this ticket (or after rotating to a new chat):
       // capture fresh paginated Jira ticket context + all images automatically.
       const extracted = await performExtractContext(tab.id!, lockRes.signal);
       images = extracted.images;
+      contextFile = buildTicketContextFile(extracted.context);
       prompt = buildPromptForPreset(
         message.presetId,
         extracted.context,
         settings,
-        message.customQuestion
+        message.customQuestion,
+        contextFile?.filename
       );
     }
 
@@ -1223,14 +1269,18 @@ async function handleRunPreset(
     }
 
     await updateLock({
-      phase: images.length > 0 ? 'uploading_images' : 'sending_prompt',
+      phase: images.length > 0 || contextFile ? 'uploading_images' : 'sending_prompt',
       statusMessage: rotateChat
         ? 'Starting fresh Copilot chat for better speed...'
         : isFollowUp
           ? 'Sending follow-up to Copilot (reusing chat context)...'
-          : images.length > 0
-            ? `Sending ticket + ${images.length} image${images.length === 1 ? '' : 's'} to Copilot...`
-            : 'Sending context to Copilot...',
+          : contextFile
+            ? images.length > 0
+              ? `Sending ${images.length} image${images.length === 1 ? '' : 's'} + full context file to Copilot...`
+              : 'Sending full context file to Copilot...'
+            : images.length > 0
+              ? `Sending ticket + ${images.length} image${images.length === 1 ? '' : 's'} to Copilot...`
+              : 'Sending context to Copilot...',
       copilotTabId: copilot.tabId,
     });
 
@@ -1238,8 +1288,11 @@ async function handleRunPreset(
       if (currentLock.isLocked && currentLock.activeJobId === lockRes.jobId) {
         void updateLock({
           phase: 'awaiting_copilot',
-          statusMessage:
-            images.length > 0
+          statusMessage: contextFile
+            ? images.length > 0
+              ? `Waiting for Copilot (${images.length} image${images.length === 1 ? '' : 's'} + context file attached)...`
+              : 'Waiting for Copilot (full context file attached)...'
+            : images.length > 0
               ? `Waiting for Copilot (${images.length} image${images.length === 1 ? '' : 's'} attached)...`
               : 'Waiting for Copilot response...',
         });
@@ -1254,6 +1307,7 @@ async function handleRunPreset(
         lockRes.jobId,
         prompt,
         images,
+        contextFile,
         rotateChat,
         lockRes.signal
       );

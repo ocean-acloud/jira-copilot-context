@@ -183,6 +183,7 @@ function cleanVal(val: string | undefined, fallback: string): string {
 
 export interface EmailTemplateRenderOptions {
   includeProbing?: boolean;
+  attachedContextFilename?: string;
 }
 
 export function getActiveDynamicFields(
@@ -232,10 +233,12 @@ export function buildEmailTemplatePrompt(
     ].join('\n');
   }
 
-  const formattedContext = formatTicketContextForPrompt(context, {
-    includeRawHttp: settings.includeRawHttp,
-    maxChars: settings.maxContextChars,
-  });
+  const formattedContext = options?.attachedContextFilename
+    ? `The complete, untruncated Jira ticket context is attached as \`${options.attachedContextFilename}\`. Read the entire attached file carefully before filling the JSON fields.`
+    : formatTicketContextForPrompt(context, {
+        includeRawHttp: settings.includeRawHttp,
+        maxChars: settings.maxContextChars,
+      });
 
   const imageInstruction =
     context.images.length > 0

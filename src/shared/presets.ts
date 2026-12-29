@@ -53,12 +53,15 @@ export function buildPromptForPreset(
   presetId: PresetId,
   context: JiraTicketContext,
   settings: ExtensionSettings,
-  customQuestion?: string
+  customQuestion?: string,
+  attachedContextFilename?: string
 ): string {
-  const formattedContext = formatTicketContextForPrompt(context, {
-    includeRawHttp: settings.includeRawHttp,
-    maxChars: settings.maxContextChars,
-  });
+  const formattedContext = attachedContextFilename
+    ? `The complete, untruncated Jira ticket context (all fields, comments, changelog, and HTTP data) is attached as \`${attachedContextFilename}\`. Read the entire attached file carefully before answering.`
+    : formatTicketContextForPrompt(context, {
+        includeRawHttp: settings.includeRawHttp,
+        maxChars: settings.maxContextChars,
+      });
 
   const imageInstruction =
     context.images.length > 0
@@ -109,9 +112,33 @@ export function buildPromptForPreset(
 export function buildPromptForMyTickets(
   ctx: MyTicketsContext,
   settings: ExtensionSettings,
-  customQuestion?: string
+  customQuestion?: string,
+  attachedContextFilename?: string
 ): string {
-  const formatted = formatMyTicketsContextForPrompt(ctx, settings.maxContextChars);
+  const formatted = attachedContextFilename
+    ? [
+        ctx.stats
+          ? [
+              '### Pre-Computed Activity & Report Metrics (exact)',
+              `- Total Cases Handled: ${ctx.stats.totalTouched}`,
+              `- Currently Assigned to Me: ${ctx.stats.currentlyAssigned}`,
+              `- Resolved / Closed: ${ctx.stats.resolvedCount}`,
+              `- Open / In Progress: ${ctx.stats.openCount}`,
+              `- Escalated / Reassigned Away: ${ctx.stats.escalatedOrReassignedCount}`,
+              `- My Comments Written: ${ctx.stats.myCommentsCount}`,
+              `- My Status Transitions: ${ctx.stats.myTransitionsCount}`,
+              ...(ctx.stats.myWorklogMinutes > 0
+                ? [
+                    `- My Time Logged: ${ctx.stats.myWorklogMinutes} min (${(ctx.stats.myWorklogMinutes / 60).toFixed(1)}h)`,
+                  ]
+                : []),
+            ].join('\n')
+          : '',
+        `The complete, untruncated list of all ${ctx.tickets.length} Jira cases with full action history, escalations, comments, and worklogs is attached as \`${attachedContextFilename}\`. Read the entire attached file carefully before answering.`,
+      ]
+        .filter(Boolean)
+        .join('\n\n')
+    : formatMyTicketsContextForPrompt(ctx, settings.maxContextChars);
   const question =
     (customQuestion ?? '').trim() ||
     [
@@ -186,7 +213,8 @@ export function buildInternalNotePrompt(
   context: JiraTicketContext | null,
   settings: ExtensionSettings,
   isFollowUp: boolean,
-  extraNotes?: string
+  extraNotes?: string,
+  attachedContextFilename?: string
 ): string {
   const instructions = [
     'Write a concise, factual **Internal Note** for support engineers (NOT customer-facing).',
@@ -209,10 +237,12 @@ export function buildInternalNotePrompt(
     ].join('\n');
   }
 
-  const formattedContext = formatTicketContextForPrompt(context, {
-    includeRawHttp: settings.includeRawHttp,
-    maxChars: settings.maxContextChars,
-  });
+  const formattedContext = attachedContextFilename
+    ? `The complete, untruncated Jira ticket context (all fields, comments, changelog, and HTTP data) is attached as \`${attachedContextFilename}\`. Read the entire attached file carefully before writing the internal note.`
+    : formatTicketContextForPrompt(context, {
+        includeRawHttp: settings.includeRawHttp,
+        maxChars: settings.maxContextChars,
+      });
 
   const imageInstruction =
     context.images.length > 0

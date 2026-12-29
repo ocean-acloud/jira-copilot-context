@@ -78,6 +78,12 @@ export interface TicketImagePayload extends TicketImageMeta {
   dataUrl: string;
 }
 
+export interface ContextFileAttachment {
+  filename: string;
+  content: string;
+  mimeType: string;
+}
+
 export interface JiraDomFallback {
   summary?: string;
   description?: string;
@@ -338,6 +344,7 @@ export type BackgroundToCopilotMessage =
       jobId: string;
       prompt: string;
       images: TicketImagePayload[];
+      contextFile?: ContextFileAttachment;
       startNewChat?: boolean;
     }
   | { type: 'COPILOT_POLL'; jobId: string }
@@ -346,6 +353,7 @@ export type BackgroundToCopilotMessage =
 export interface CopilotSubmitResponse {
   ok: boolean;
   imagesAttached?: number;
+  contextFileAttached?: boolean;
   error?: string;
   requiresLogin?: boolean;
   cancelled?: boolean;

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  FULL_CONTEXT_MAX_CHARS,
   cleanCopilotResponseText,
   extractGraphqlOperationName,
   extractJiraIssueKey,
@@ -12,7 +13,11 @@ import {
   parseStructuredEmailResponse,
   preferMediaUrl,
 } from '../context-formatter';
-import { buildFollowUpPrompt, buildInternalNotePrompt } from '../presets';
+import {
+  buildFollowUpPrompt,
+  buildInternalNotePrompt,
+  buildPromptForMyTickets,
+} from '../presets';
 import { DEFAULT_SETTINGS } from '../storage';
 import type { JiraTicketContext, MyTicketsContext } from '../types';
 
@@ -447,5 +452,76 @@ describe('markdownToProseMirrorHtml & buildInternalNotePrompt', () => {
     expect(followUp).toContain('already shared');
     expect(followUp).toContain('Keep brief');
     expect(followUp).not.toContain('## Jira Ticket Context');
+  });
+
+  it('references attached .txt context file instead of inlining when context is large', () => {
+    const ctx: JiraTicketContext = {
+      issueKey: 'OIT-1835',
+      pageUrl: 'https://acloud-asia.atlassian.net/browse/OIT-1835',
+      pageTitle: 'OIT-1835',
+      capturedAt: Date.now(),
+      httpResponses: [],
+      images: [],
+    };
+    const notePrompt = buildInternalNotePrompt(
+      ctx,
+      DEFAULT_SETTINGS,
+      false,
+      undefined,
+      'jira-context-OIT-1835.txt'
+    );
+    expect(notePrompt).toContain('jira-context-OIT-1835.txt');
+    expect(notePrompt).not.toContain('## Jira Ticket Context');
+
+    const myCtx: MyTicketsContext = {
+      siteOrigin: 'https://acloud-asia.atlassian.net',
+      timeframe: '30d',
+      totalCount: 1,
+      capturedAt: Date.now(),
+      stats: {
+        totalTouched: 1,
+        currentlyAssigned: 1,
+        resolvedCount: 0,
+        openCount: 1,
+        escalatedOrReassignedCount: 0,
+        myCommentsCount: 0,
+        myTransitionsCount: 0,
+        myWorklogMinutes: 0,
+        escalatedToBreakdown: {},
+        byStatus: { Open: 1 },
+        byPriority: {},
+        byProject: {},
+        byIssueType: {},
+      },
+      tickets: [
+        {
+          key: 'MSS-1',
+          summary: 'Sample ticket',
+          status: 'Open',
+          priority: 'Medium',
+          issueType: 'Incident',
+          project: 'MSS',
+          reporter: 'Alice',
+          created: '2026-12-01T00:00:00Z',
+          updated: '2026-12-02T00:00:00Z',
+          labels: [],
+          descriptionPreview: 'Long text '.repeat(3000),
+        },
+      ],
+    };
+
+    const full = formatMyTicketsContextForPrompt(myCtx, FULL_CONTEXT_MAX_CHARS);
+    expect(full).toContain('MSS-1');
+    expect(full).not.toContain('truncated');
+
+    const reportPrompt = buildPromptForMyTickets(
+      myCtx,
+      DEFAULT_SETTINGS,
+      undefined,
+      'jira-my-activity-30d.txt'
+    );
+    expect(reportPrompt).toContain('jira-my-activity-30d.txt');
+    expect(reportPrompt).toContain('Total Cases Handled: 1');
+    expect(reportPrompt).not.toContain('MSS-1');
   });
 });

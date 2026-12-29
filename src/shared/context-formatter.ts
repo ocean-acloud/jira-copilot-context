@@ -1,5 +1,8 @@
 import type { CapturedHttpEntry, JiraTicketContext, MyTicketsContext } from './types';
 
+export const INLINE_CONTEXT_LIMIT = 20_000;
+export const FULL_CONTEXT_MAX_CHARS = 500_000;
+
 const ISSUE_KEY_PATTERN = /\b([A-Z][A-Z0-9_]+-\d+)\b/;
 
 /**

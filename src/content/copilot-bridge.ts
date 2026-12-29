@@ -1,6 +1,7 @@
 import { cleanCopilotResponseText } from '../shared/context-formatter';
 import type {
   BackgroundToCopilotMessage,
+  ContextFileAttachment,
   CopilotPingResponse,
   CopilotPollResponse,
   CopilotSubmitResponse,
@@ -234,80 +235,140 @@ function isUploadingInProgress(): boolean {
   });
 }
 
-async function attachImages(
-  images: TicketImagePayload[],
+function contextFileToFile(attachment: ContextFileAttachment): File {
+  return new File([attachment.content], attachment.filename || 'jira-context.txt', {
+    type: attachment.mimeType || 'text/plain',
+  });
+}
+
+function inputAcceptsGeneralFiles(input: HTMLInputElement): boolean {
+  const accept = (input.getAttribute('accept') || '').trim().toLowerCase();
+  if (!accept) return true;
+  return (
+    accept.includes('*/*') ||
+    accept.includes('.txt') ||
+    accept.includes('.md') ||
+    accept.includes('text/')
+  );
+}
+
+function attachFilesToInput(files: File[], input: HTMLInputElement): boolean {
+  if (files.length === 0) return false;
+  try {
+    const dt = new DataTransfer();
+    for (const file of files) {
+      dt.items.add(file);
+    }
+    input.files = dt.files;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function attachFilesViaPasteOrDrop(
+  files: File[],
   composer: HTMLElement,
   signal: AbortSignal
 ): Promise<number> {
-  if (images.length === 0) return 0;
+  if (files.length === 0) return 0;
+  let attached = 0;
+  composer.focus();
+  const batchSize = 3;
 
-  const files = images.map(dataUrlToFile);
-  let attachedCount = 0;
-
-  // Strategy 1: File input (preferred when present and accepts images)
-  const fileInputs = querySelectorAllDeep([
-    'input[type="file"][accept*="image" i]',
-    'input[type="file"]',
-  ]) as HTMLInputElement[];
-
-  if (fileInputs.length > 0) {
-    const fileInput = fileInputs[0];
+  for (let i = 0; i < files.length; i += batchSize) {
+    if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+    const batch = files.slice(i, i + batchSize);
     try {
       const dt = new DataTransfer();
-      for (const file of files) {
+      for (const file of batch) {
         dt.items.add(file);
       }
-      fileInput.files = dt.files;
-      fileInput.dispatchEvent(new Event('input', { bubbles: true }));
-      fileInput.dispatchEvent(new Event('change', { bubbles: true }));
-      attachedCount = files.length;
+      composer.dispatchEvent(
+        new ClipboardEvent('paste', {
+          clipboardData: dt,
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+      attached += batch.length;
     } catch {
-      attachedCount = 0;
-    }
-  }
-
-  // Strategy 2: Paste events into the composer (great for M365 Copilot rich editor)
-  if (attachedCount === 0) {
-    composer.focus();
-    const batchSize = 3;
-    for (let i = 0; i < files.length; i += batchSize) {
-      if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
-      const batch = files.slice(i, i + batchSize);
       try {
         const dt = new DataTransfer();
         for (const file of batch) {
           dt.items.add(file);
         }
-        const pasteEvent = new ClipboardEvent('paste', {
-          clipboardData: dt,
-          bubbles: true,
-          cancelable: true,
-        });
-        composer.dispatchEvent(pasteEvent);
-        attachedCount += batch.length;
+        composer.dispatchEvent(
+          new DragEvent('dragenter', { dataTransfer: dt, bubbles: true, cancelable: true })
+        );
+        composer.dispatchEvent(
+          new DragEvent('dragover', { dataTransfer: dt, bubbles: true, cancelable: true })
+        );
+        composer.dispatchEvent(
+          new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true })
+        );
+        attached += batch.length;
       } catch {
-        // Fallback Strategy 3: Drag & drop event
-        try {
-          const dt = new DataTransfer();
-          for (const file of batch) {
-            dt.items.add(file);
-          }
-          composer.dispatchEvent(
-            new DragEvent('dragenter', { dataTransfer: dt, bubbles: true, cancelable: true })
-          );
-          composer.dispatchEvent(
-            new DragEvent('dragover', { dataTransfer: dt, bubbles: true, cancelable: true })
-          );
-          composer.dispatchEvent(
-            new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true })
-          );
-          attachedCount += batch.length;
-        } catch {
-          // ignore
-        }
+        // ignore
       }
-      await sleep(350, signal);
     }
+    await sleep(350, signal);
+  }
+
+  return attached;
+}
+
+async function attachAllFiles(
+  images: TicketImagePayload[],
+  contextFile: ContextFileAttachment | undefined,
+  composer: HTMLElement,
+  signal: AbortSignal
+): Promise<{ imagesAttached: number; contextFileAttached: boolean }> {
+  const imageFiles = images.map(dataUrlToFile);
+  const ctxFileObj = contextFile ? contextFileToFile(contextFile) : null;
+
+  if (imageFiles.length === 0 && !ctxFileObj) {
+    return { imagesAttached: 0, contextFileAttached: false };
+  }
+
+  const allFileInputs = querySelectorAllDeep([
+    'input[type="file"]',
+  ]) as HTMLInputElement[];
+  const generalInput = allFileInputs.find(inputAcceptsGeneralFiles) ?? null;
+  const imageInput =
+    allFileInputs.find((i) => (i.getAttribute('accept') || '').toLowerCase().includes('image')) ??
+    generalInput;
+
+  let imagesAttached = 0;
+  let contextFileAttached = false;
+
+  // Prefer attaching all files together into a single general input so we never overwrite input.files
+  if (generalInput && ctxFileObj && (imageFiles.length === 0 || generalInput === imageInput)) {
+    const combined = [...imageFiles, ctxFileObj];
+    if (attachFilesToInput(combined, generalInput)) {
+      imagesAttached = imageFiles.length;
+      contextFileAttached = true;
+    }
+  } else {
+    if (imageFiles.length > 0 && imageInput) {
+      if (attachFilesToInput(imageFiles, imageInput)) {
+        imagesAttached = imageFiles.length;
+      }
+    }
+    if (ctxFileObj && generalInput && generalInput !== imageInput) {
+      contextFileAttached = attachFilesToInput([ctxFileObj], generalInput);
+    }
+  }
+
+  // Fallback to paste / drag-and-drop for any files not attached via <input type="file">
+  if (imageFiles.length > 0 && imagesAttached === 0) {
+    imagesAttached = await attachFilesViaPasteOrDrop(imageFiles, composer, signal);
+  }
+  if (ctxFileObj && !contextFileAttached) {
+    const count = await attachFilesViaPasteOrDrop([ctxFileObj], composer, signal);
+    contextFileAttached = count > 0;
   }
 
   // Wait for uploads to register and settle
@@ -321,7 +382,7 @@ async function attachImages(
     await sleep(450, signal);
   }
 
-  return attachedCount;
+  return { imagesAttached, contextFileAttached };
 }
 
 function insertPromptText(composer: HTMLElement, text: string): void {
@@ -1119,6 +1180,7 @@ async function handleSubmit(
   jobId: string,
   prompt: string,
   images: TicketImagePayload[],
+  contextFile: ContextFileAttachment | undefined,
   shouldStartNewChat = false
 ): Promise<CopilotSubmitResponse> {
   if (activeAbortController) {
@@ -1139,8 +1201,13 @@ async function handleSubmit(
     const baselineLastText = baselineCount > 0 ? baseline[baselineCount - 1] : '';
     const baselineFeedbackCount = countVisibleFeedbackButtons();
 
-    // Always attach ALL captured ticket images first
-    const imagesAttached = await attachImages(images, composer, controller.signal);
+    // Always attach ALL captured ticket images (+ full context .txt file when oversized)
+    const { imagesAttached, contextFileAttached } = await attachAllFiles(
+      images,
+      contextFile,
+      composer,
+      controller.signal
+    );
 
     insertPromptText(composer, prompt);
 
@@ -1161,7 +1228,7 @@ async function handleSubmit(
     await sleep(120, controller.signal);
     clickSendNow(composer);
 
-    return { ok: true, imagesAttached };
+    return { ok: true, imagesAttached, contextFileAttached };
   } catch (err: unknown) {
     activePollState = null;
     if (err instanceof DOMException && err.name === 'AbortError') {
@@ -1299,6 +1366,7 @@ function install(): void {
           message.jobId,
           message.prompt,
           message.images ?? [],
+          message.contextFile,
           Boolean(message.startNewChat)
         )
           .then((res) => sendResponse(res))
