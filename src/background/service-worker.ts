@@ -659,6 +659,49 @@ async function waitForTabReady(
   return tab;
 }
 
+let activeCopilotCheck: Promise<CopilotStatus> | null = null;
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`TIMEOUT:${label}`)), ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+function protectTabFromDiscard(tabId: number): void {
+  try {
+    void chrome.tabs.update(tabId, { autoDiscardable: false }).catch(() => {});
+  } catch {
+    // ignore if browser build does not support autoDiscardable
+  }
+}
+
+async function pingCopilotWithTimeout(
+  tabId: number,
+  timeoutMs = 4000,
+  signal?: AbortSignal
+): Promise<CopilotPingResponse> {
+  return await withTimeout(
+    sendMessageToTabReliable<CopilotPingResponse>(
+      tabId,
+      'copilot-bridge.js',
+      { type: 'COPILOT_PING' },
+      signal
+    ),
+    timeoutMs,
+    'COPILOT_PING'
+  );
+}
+
 async function wakeOrReloadCopilotTab(
   tab: chrome.tabs.Tab,
   forceReload: boolean,
@@ -707,9 +750,10 @@ async function ensureBackgroundCopilotTab(
   }
 
   const tabId = tab.id;
+  protectTabFromDiscard(tabId);
   await updateLock({ copilotTabId: tabId });
 
-  const settled = await waitForTabReady(tabId, signal);
+  let settled = await waitForTabReady(tabId, signal);
   if (isLoginUrl(settled.url)) {
     setCopilotStatus({
       state: 'signed_out',
@@ -738,12 +782,21 @@ async function ensureBackgroundCopilotTab(
   }
 
   try {
-    const ping = await sendMessageToTabReliable<CopilotPingResponse>(
-      tabId,
-      'copilot-bridge.js',
-      { type: 'COPILOT_PING' },
-      signal
-    );
+    let ping: CopilotPingResponse;
+    try {
+      ping = await pingCopilotWithTimeout(tabId, 5000, signal);
+    } catch (pingErr) {
+      if (pingErr instanceof Error && pingErr.message === 'TIMEOUT:COPILOT_PING') {
+        await updateLock({
+          phase: 'opening_copilot',
+          statusMessage: 'Waking sleeping Copilot tab in the background...',
+        });
+        settled = await wakeOrReloadCopilotTab(settled, true, signal, 20_000);
+        ping = await pingCopilotWithTimeout(tabId, 5000, signal);
+      } else {
+        throw pingErr;
+      }
+    }
     if (ping?.isLoginPage) {
       setCopilotStatus({
         state: 'signed_out',
@@ -1903,7 +1956,7 @@ function formatHost(url: string | null): string {
   }
 }
 
-async function checkCopilotStatus(
+async function runCheckCopilotStatus(
   openIfClosed = false,
   reloadTab = false
 ): Promise<CopilotStatus> {
@@ -1939,6 +1992,7 @@ async function checkCopilotStatus(
           checkedAt: Date.now(),
         });
       }
+      protectTabFromDiscard(tab.id);
       const controller = new AbortController();
       try {
         tab = await waitForTabReady(tab.id, controller.signal, 15_000);
@@ -1956,6 +2010,8 @@ async function checkCopilotStatus(
         checkedAt: Date.now(),
       });
     }
+
+    protectTabFromDiscard(tab.id);
 
     // Wake/reload discarded, unloaded, loading, or explicitly requested reload tab
     const needsWakeOrReload =
@@ -1995,7 +2051,7 @@ async function checkCopilotStatus(
     }
 
     const tabId = tab.id;
-    const url = tab.url ?? null;
+    let url = tab.url ?? null;
     currentLock.copilotTabId = tabId;
 
     if (tab.status !== 'complete') {
@@ -2019,13 +2075,40 @@ async function checkCopilotStatus(
     }
 
     if (isCopilotUrl(url ?? undefined)) {
-      // Allow SPA hydration up to ~6 seconds (6 retries x 1s) before reporting error
+      let autoWokeFrozenTab = false;
+      // Allow SPA hydration up to ~6 seconds (6 retries x 1s) with per-ping timeout
       for (let attempt = 0; attempt < 6; attempt++) {
-        const ping = await sendMessageToTabReliable<CopilotPingResponse>(
-          tabId,
-          'copilot-bridge.js',
-          { type: 'COPILOT_PING' }
-        );
+        let ping: CopilotPingResponse;
+        try {
+          ping = await pingCopilotWithTimeout(tabId, 4000);
+        } catch (pingErr) {
+          if (
+            pingErr instanceof Error &&
+            pingErr.message === 'TIMEOUT:COPILOT_PING' &&
+            !autoWokeFrozenTab
+          ) {
+            // Tab is frozen/sleeping (Edge Sleeping Tabs / Chrome Tab Freeze):
+            // auto-reload once in the background instead of hanging forever.
+            autoWokeFrozenTab = true;
+            setCopilotStatus({
+              ...currentCopilotStatus,
+              state: 'loading',
+              message: 'Waking sleeping Copilot tab...',
+              tabId,
+              url,
+              checkedAt: Date.now(),
+            });
+            const controller = new AbortController();
+            try {
+              tab = await wakeOrReloadCopilotTab(tab, true, controller.signal, 15_000);
+              url = tab.url ?? url;
+            } catch {
+              // inspect below on retry
+            }
+            continue;
+          }
+          throw pingErr;
+        }
         if (ping?.isLoginPage) {
           return setCopilotStatus({
             state: 'signed_out',
@@ -2076,14 +2159,35 @@ async function checkCopilotStatus(
         checkedAt: Date.now(),
       });
     }
+    const isTimeout = err instanceof Error && err.message === 'TIMEOUT:COPILOT_PING';
     return setCopilotStatus({
       state: 'error',
-      message: err instanceof Error ? err.message : 'Connection error',
+      message: isTimeout
+        ? 'Copilot tab is asleep — click Reload or Open'
+        : err instanceof Error
+          ? err.message
+          : 'Connection error',
       tabId: currentCopilotStatus.tabId,
       url: currentCopilotStatus.url,
       checkedAt: Date.now(),
     });
   }
+}
+
+async function checkCopilotStatus(
+  openIfClosed = false,
+  reloadTab = false
+): Promise<CopilotStatus> {
+  if (activeCopilotCheck && !reloadTab) {
+    return await activeCopilotCheck;
+  }
+  const promise = runCheckCopilotStatus(openIfClosed, reloadTab).finally(() => {
+    if (activeCopilotCheck === promise) {
+      activeCopilotCheck = null;
+    }
+  });
+  activeCopilotCheck = promise;
+  return await promise;
 }
 
 function notifyActiveTabChanged(): void {
@@ -2184,10 +2288,14 @@ chrome.runtime.onMessage.addListener(
               getSessionChat(),
             ]);
             chatSession = { ...persistedChat };
-            const copilotStatus =
-              currentCopilotStatus.checkedAt === 0 && !currentLock.isLocked
-                ? await checkCopilotStatus(true)
-                : { ...currentCopilotStatus, chatTurnCount: chatSession.turnCount };
+            if (currentCopilotStatus.checkedAt === 0 && !currentLock.isLocked) {
+              // Kick off Copilot check asynchronously so Side Panel never blocks on Loading...
+              void checkCopilotStatus(true);
+            }
+            const copilotStatus = {
+              ...currentCopilotStatus,
+              chatTurnCount: chatSession.turnCount,
+            };
             return {
               lock: currentLock,
               context,
