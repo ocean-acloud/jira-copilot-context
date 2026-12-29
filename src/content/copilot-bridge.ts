@@ -773,55 +773,91 @@ function getButtonMatchText(el: Element): string {
   return aria || text;
 }
 
-async function deleteCurrentChat(
-  signal?: AbortSignal
-): Promise<{ deleted: boolean; reason?: string }> {
-  const menuBtn = findHeaderMoreActionsButton();
-  if (!menuBtn) {
-    return {
-      deleted: false,
-      reason: 'Could not find the Copilot chat actions menu.',
-    };
+function querySelectorAllDeepUnion(selectors: string[]): Element[] {
+  const roots = collectRoots(document);
+  const found: Element[] = [];
+  const seen = new Set<Element>();
+
+  for (const selector of selectors) {
+    for (const root of roots) {
+      let matches: NodeListOf<Element>;
+      try {
+        matches = root.querySelectorAll(selector);
+      } catch {
+        continue;
+      }
+      for (const el of matches) {
+        if (!seen.has(el)) {
+          seen.add(el);
+          found.push(el);
+        }
+      }
+    }
   }
+  return found;
+}
 
-  menuBtn.click();
-  await sleep(350, signal);
+function triggerButtonClick(el: HTMLElement): void {
+  try {
+    el.focus();
+  } catch {
+    // ignore
+  }
+  try {
+    el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true }));
+  } catch {
+    // PointerEvent may not be available in some contexts
+  }
+  el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+  el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }));
+  el.click();
+}
 
-  const menuItems = querySelectorAllDeep([
+function dispatchEscapeKey(): void {
+  document.dispatchEvent(
+    new KeyboardEvent('keydown', {
+      key: 'Escape',
+      code: 'Escape',
+      keyCode: 27,
+      which: 27,
+      bubbles: true,
+      cancelable: true,
+    })
+  );
+}
+
+function findDeleteMenuItem(): {
+  deleteItem: HTMLElement | null;
+  foundMenuItems: string[];
+} {
+  const menuItems = querySelectorAllDeepUnion([
+    '[role="menu"] [role="menuitem"]',
+    '[role="menu"] button',
+    '[role="menu"] [role="option"]',
     '[role="menuitem"]',
-    '[role="option"]',
-    'button',
-  ]);
-  const deleteItem = menuItems.find((el): el is HTMLElement => {
-    if (!(el instanceof HTMLElement) || !isElementVisible(el)) return false;
-    const text = getButtonMatchText(el);
-    return /^delete(?:\s+(?:chat|conversation|thread))?$/i.test(text);
-  });
+  ]).filter((el): el is HTMLElement => el instanceof HTMLElement && isElementVisible(el));
 
-  if (!deleteItem) {
-    document.dispatchEvent(
-      new KeyboardEvent('keydown', {
-        key: 'Escape',
-        code: 'Escape',
-        keyCode: 27,
-        which: 27,
-        bubbles: true,
-        cancelable: true,
-      })
-    );
-    return {
-      deleted: false,
-      reason: 'No active Copilot chat to delete (already on a new chat).',
-    };
+  const foundMenuItems: string[] = [];
+  let deleteItem: HTMLElement | null = null;
+
+  for (const el of menuItems) {
+    const label = getButtonMatchText(el);
+    if (label && foundMenuItems.length < 15) {
+      foundMenuItems.push(label.slice(0, 48));
+    }
+    if (!deleteItem && /\bdelete\b/i.test(label) && !/\b(cancel|undelete)\b/i.test(label)) {
+      deleteItem = el;
+    }
   }
 
-  deleteItem.click();
+  return { deleteItem, foundMenuItems };
+}
 
-  // Wait briefly for confirmation dialog and click confirm if presented
-  const confirmDeadline = Date.now() + 1500;
+async function confirmDeleteDialog(signal?: AbortSignal): Promise<boolean> {
+  const confirmDeadline = Date.now() + 1800;
   while (Date.now() < confirmDeadline) {
     await sleep(150, signal);
-    const dialogButtons = querySelectorAllDeep([
+    const dialogButtons = querySelectorAllDeepUnion([
       '[role="dialog"] button',
       '[role="alertdialog"] button',
     ]);
@@ -831,13 +867,120 @@ async function deleteCurrentChat(
       return /^(?:delete|confirm|yes(?:,\s*delete)?)$/i.test(text);
     });
     if (confirmBtn) {
-      confirmBtn.click();
-      break;
+      triggerButtonClick(confirmBtn);
+      return true;
+    }
+  }
+  return false;
+}
+
+async function deleteCurrentChat(signal?: AbortSignal): Promise<{
+  deleted: boolean;
+  reason?: string;
+  diagnostics?: Record<string, unknown>;
+}> {
+  let clickedMenuLabel: string | null = null;
+  let foundMenuItems: string[] = [];
+  let sidebarFoundMenuItems: string[] = [];
+
+  // Strategy 1: Header "More actions" menu
+  const menuBtn = findHeaderMoreActionsButton();
+  if (menuBtn) {
+    clickedMenuLabel = describeElement(menuBtn);
+    triggerButtonClick(menuBtn);
+    await sleep(500, signal);
+
+    const headerResult = findDeleteMenuItem();
+    foundMenuItems = headerResult.foundMenuItems;
+
+    if (headerResult.deleteItem) {
+      const targetLabel = getButtonMatchText(headerResult.deleteItem);
+      triggerButtonClick(headerResult.deleteItem);
+      const confirmed = await confirmDeleteDialog(signal);
+      await sleep(650, signal);
+      return {
+        deleted: true,
+        diagnostics: { strategy: 'header', clickedMenuLabel, targetLabel, confirmed },
+      };
+    }
+
+    dispatchEscapeKey();
+    await sleep(200, signal);
+  }
+
+  // Strategy 2: Active sidebar chat item overflow/delete menu fallback
+  const activeSidebarItems = querySelectorAllDeepUnion([
+    'nav [aria-current="page"]',
+    '[role="navigation"] [aria-current="page"]',
+    '[role="treeitem"][aria-selected="true"]',
+    '[role="listitem"][aria-selected="true"]',
+    '[role="option"][aria-selected="true"]',
+  ]).filter((el): el is HTMLElement => el instanceof HTMLElement && isElementVisible(el));
+
+  for (const activeItem of activeSidebarItems) {
+    activeItem.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, cancelable: true }));
+    activeItem.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true, cancelable: true }));
+    await sleep(150, signal);
+
+    const container = activeItem.parentElement ?? activeItem;
+    const actionButtons = Array.from(
+      container.querySelectorAll(
+        'button[aria-label*="More" i], button[title*="More" i], button[aria-label*="Option" i], button[aria-label*="Delete" i]'
+      )
+    ).filter((el): el is HTMLElement => el instanceof HTMLElement && isElementVisible(el));
+
+    const directDelete = actionButtons.find((btn) => {
+      const label = getButtonMatchText(btn);
+      return /\bdelete\b/i.test(label) && !/\b(cancel|undelete)\b/i.test(label);
+    });
+    if (directDelete) {
+      const targetLabel = getButtonMatchText(directDelete);
+      triggerButtonClick(directDelete);
+      const confirmed = await confirmDeleteDialog(signal);
+      await sleep(650, signal);
+      return {
+        deleted: true,
+        diagnostics: { strategy: 'sidebar-direct', targetLabel, confirmed },
+      };
+    }
+
+    if (actionButtons.length > 0) {
+      triggerButtonClick(actionButtons[0]);
+      await sleep(450, signal);
+      const sidebarResult = findDeleteMenuItem();
+      sidebarFoundMenuItems = sidebarResult.foundMenuItems;
+
+      if (sidebarResult.deleteItem) {
+        const targetLabel = getButtonMatchText(sidebarResult.deleteItem);
+        triggerButtonClick(sidebarResult.deleteItem);
+        const confirmed = await confirmDeleteDialog(signal);
+        await sleep(650, signal);
+        return {
+          deleted: true,
+          diagnostics: {
+            strategy: 'sidebar-menu',
+            clickedMenuLabel: describeElement(actionButtons[0]),
+            targetLabel,
+            confirmed,
+          },
+        };
+      }
+
+      dispatchEscapeKey();
+      await sleep(150, signal);
     }
   }
 
-  await sleep(650, signal);
-  return { deleted: true };
+  return {
+    deleted: false,
+    reason: 'Could not find Delete option on this Copilot chat.',
+    diagnostics: {
+      clickedMenuLabel,
+      foundMenuItems,
+      sidebarFoundMenuItems,
+      activeSidebarCount: activeSidebarItems.length,
+    },
+  };
 }
 
 const FEEDBACK_ACTION_SELECTORS = [
