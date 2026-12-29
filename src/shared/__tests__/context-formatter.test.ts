@@ -291,6 +291,71 @@ describe('formatMyTicketsContextForPrompt', () => {
     expect(capped).toContain('MSS-2343');
     expect(capped).toContain('truncated');
   });
+
+  it('renders pre-computed KPIs, escalations, actions, comments, and time logged', () => {
+    const ctx: MyTicketsContext = {
+      siteOrigin: 'https://acloud-asia.atlassian.net',
+      timeframe: '30d',
+      currentUser: { accountId: 'u1', displayName: 'Ocean Nguyen' },
+      totalCount: 2,
+      capturedAt: Date.parse('2026-12-29T02:00:00Z'),
+      stats: {
+        totalTouched: 2,
+        currentlyAssigned: 1,
+        resolvedCount: 1,
+        openCount: 1,
+        escalatedOrReassignedCount: 1,
+        myCommentsCount: 4,
+        myTransitionsCount: 3,
+        myWorklogMinutes: 90,
+        escalatedToBreakdown: { 'Andy Koh': 1 },
+        byStatus: { Resolved: 1, 'In Progress': 1 },
+        byPriority: { High: 1, Medium: 1 },
+        byProject: { MSS: 2 },
+        byIssueType: { Incident: 2 },
+      },
+      tickets: [
+        {
+          key: 'MSS-2387',
+          summary: 'Shared drive Error 67',
+          status: 'In Progress',
+          priority: 'High',
+          issueType: 'Incident',
+          project: 'MSS',
+          reporter: 'Fatin',
+          assignee: 'Andy Koh',
+          created: '2026-12-15T01:00:00Z',
+          updated: '2026-12-28T06:00:00Z',
+          labels: [],
+          isAssignedToMe: false,
+          escalatedTo: 'Andy Koh',
+          escalatedAt: '2026-12-27T04:00:00Z',
+          myCommentCount: 2,
+          lastMyComment: '(2026-12-27) Escalated for on-site check.',
+          myTimeSpentSeconds: 3600,
+          myActions: [
+            {
+              date: '2026-12-27T04:00:00Z',
+              type: 'escalation',
+              detail: 'Reassigned Ocean Nguyen -> Andy Koh',
+            },
+          ],
+        },
+      ],
+    };
+
+    const output = formatMyTicketsContextForPrompt(ctx, 10000);
+    expect(output).toContain('User: Ocean Nguyen');
+    expect(output).toContain('Timeframe: Last 30 days');
+    expect(output).toContain('Pre-Computed Activity & Report Metrics (exact)');
+    expect(output).toContain('Escalated / Reassigned Away: 1');
+    expect(output).toContain('Escalated To: Andy Koh (1)');
+    expect(output).toContain('My Time Logged: 90 min (1.5h)');
+    expect(output).toContain('Escalated -> Andy Koh (2026-12-27)');
+    expect(output).toContain('Reassigned Ocean Nguyen -> Andy Koh');
+    expect(output).toContain('My comments (2): (2026-12-27) Escalated for on-site check.');
+    expect(output).toContain('My time logged: 60 min');
+  });
 });
 
 describe('buildFollowUpPrompt', () => {

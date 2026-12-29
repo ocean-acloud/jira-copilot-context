@@ -653,6 +653,27 @@ async function waitForTabReady(
   return tab;
 }
 
+async function wakeOrReloadCopilotTab(
+  tab: chrome.tabs.Tab,
+  forceReload: boolean,
+  signal: AbortSignal,
+  timeoutMs = 15_000
+): Promise<chrome.tabs.Tab> {
+  if (tab.id === undefined) return tab;
+  if (forceReload || tab.discarded || tab.status === 'unloaded') {
+    try {
+      await chrome.tabs.reload(tab.id);
+    } catch {
+      return tab;
+    }
+    return await waitForTabReady(tab.id, signal, timeoutMs);
+  }
+  if (tab.status === 'loading') {
+    return await waitForTabReady(tab.id, signal, timeoutMs);
+  }
+  return tab;
+}
+
 async function ensureBackgroundCopilotTab(
   copilotUrl: string,
   signal: AbortSignal
@@ -667,6 +688,12 @@ async function ensureBackgroundCopilotTab(
 
   if (!tab) {
     tab = await chrome.tabs.create({ url: copilotUrl, active: false, pinned: true });
+  } else if (tab.discarded || tab.status === 'unloaded') {
+    await updateLock({
+      phase: 'opening_copilot',
+      statusMessage: 'Reloading unloaded Copilot tab in the background...',
+    });
+    tab = await wakeOrReloadCopilotTab(tab, true, signal, 20_000);
   }
 
   if (tab.id === undefined) {
@@ -996,9 +1023,10 @@ async function handleRunPreset(
   const selectedTemplate = isEmailTemplate
     ? getEmailTemplate(message.templateId)
     : null;
+  const myTicketsTimeframe = message.timeframe ?? '30d';
   const tabIssueKey = extractJiraIssueKey(tab.url ?? '');
   const scopeKey = isMyTickets
-    ? 'my-tickets'
+    ? `my-tickets:${myTicketsTimeframe}`
     : `ticket:${tabIssueKey ?? tab.url ?? ''}`;
 
   // Always reload persisted chat session in case the MV3 service worker restarted
@@ -1033,7 +1061,7 @@ async function handleRunPreset(
       : isFollowUp
         ? 'Preparing follow-up using existing chat context...'
         : isMyTickets
-          ? 'Fetching all tickets assigned to you...'
+          ? 'Fetching your Jira cases, escalations & history...'
           : 'Reading ticket context & images...'
   );
   if (!lockRes.ok) return lockRes;
@@ -1139,7 +1167,12 @@ async function handleRunPreset(
     } else if (isMyTickets) {
       const myTicketsRes = await sendMessageToTabReliable<
         JiraCollectMyTicketsResponse | { ok: false; error: string }
-      >(tab.id!, 'jira-bridge.js', { type: 'JIRA_COLLECT_MY_TICKETS', maxTickets: 150 }, lockRes.signal);
+      >(
+        tab.id!,
+        'jira-bridge.js',
+        { type: 'JIRA_COLLECT_MY_TICKETS', maxTickets: 150, timeframe: myTicketsTimeframe },
+        lockRes.signal
+      );
 
       if (!myTicketsRes || !('ok' in myTicketsRes) || !myTicketsRes.ok) {
         throw new Error(
@@ -1496,11 +1529,14 @@ function formatHost(url: string | null): string {
   }
 }
 
-async function checkCopilotStatus(openIfClosed = false): Promise<CopilotStatus> {
+async function checkCopilotStatus(
+  openIfClosed = false,
+  reloadTab = false
+): Promise<CopilotStatus> {
   setCopilotStatus({
     ...currentCopilotStatus,
     state: 'checking',
-    message: 'Checking Copilot...',
+    message: reloadTab ? 'Reloading Copilot tab...' : 'Checking Copilot...',
     checkedAt: Date.now(),
   });
 
@@ -1547,14 +1583,51 @@ async function checkCopilotStatus(openIfClosed = false): Promise<CopilotStatus> 
       });
     }
 
+    // Wake/reload discarded, unloaded, loading, or explicitly requested reload tab
+    const needsWakeOrReload =
+      reloadTab ||
+      tab.discarded === true ||
+      tab.status === 'unloaded' ||
+      tab.status === 'loading';
+
+    if (needsWakeOrReload) {
+      setCopilotStatus({
+        ...currentCopilotStatus,
+        state: 'loading',
+        message:
+          reloadTab || tab.discarded || tab.status === 'unloaded'
+            ? 'Reloading Copilot tab...'
+            : 'Waiting for Copilot to load...',
+        tabId: tab.id,
+        url: tab.url ?? null,
+        checkedAt: Date.now(),
+      });
+      const controller = new AbortController();
+      try {
+        tab = await wakeOrReloadCopilotTab(tab, reloadTab, controller.signal, 15_000);
+      } catch {
+        // inspect current tab state below
+      }
+    }
+
+    if (tab.id === undefined) {
+      return setCopilotStatus({
+        state: 'error',
+        message: 'Copilot tab was closed',
+        tabId: null,
+        url: null,
+        checkedAt: Date.now(),
+      });
+    }
+
     const tabId = tab.id;
     const url = tab.url ?? null;
     currentLock.copilotTabId = tabId;
 
     if (tab.status !== 'complete') {
       return setCopilotStatus({
-        state: 'loading',
-        message: 'Copilot loading...',
+        state: 'error',
+        message: 'Copilot tab did not finish loading — click Reload or Open',
         tabId,
         url,
         checkedAt: Date.now(),
@@ -1572,34 +1645,40 @@ async function checkCopilotStatus(openIfClosed = false): Promise<CopilotStatus> 
     }
 
     if (isCopilotUrl(url ?? undefined)) {
-      const ping = await sendMessageToTabReliable<CopilotPingResponse>(
-        tabId,
-        'copilot-bridge.js',
-        { type: 'COPILOT_PING' }
-      );
-      if (ping?.isLoginPage) {
-        return setCopilotStatus({
-          state: 'signed_out',
-          message: 'Not signed in',
+      // Allow SPA hydration up to ~6 seconds (6 retries x 1s) before reporting error
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const ping = await sendMessageToTabReliable<CopilotPingResponse>(
           tabId,
-          url,
-          checkedAt: Date.now(),
-        });
-      }
-      if (ping?.ready) {
-        const host = formatHost(url);
-        return setCopilotStatus({
-          state: 'connected',
-          message: host ? `Signed in (${host})` : 'Signed in & ready',
-          tabId,
-          url,
-          checkedAt: Date.now(),
-          chatTurnCount: chatSession.turnCount,
-        });
+          'copilot-bridge.js',
+          { type: 'COPILOT_PING' }
+        );
+        if (ping?.isLoginPage) {
+          return setCopilotStatus({
+            state: 'signed_out',
+            message: 'Not signed in',
+            tabId,
+            url,
+            checkedAt: Date.now(),
+          });
+        }
+        if (ping?.ready) {
+          const host = formatHost(url);
+          return setCopilotStatus({
+            state: 'connected',
+            message: host ? `Signed in (${host})` : 'Signed in & ready',
+            tabId,
+            url,
+            checkedAt: Date.now(),
+            chatTurnCount: chatSession.turnCount,
+          });
+        }
+        if (attempt < 5) {
+          await sleep(1000);
+        }
       }
       return setCopilotStatus({
-        state: 'loading',
-        message: 'Initializing Copilot...',
+        state: 'error',
+        message: 'Copilot tab did not finish loading — click Reload or Open',
         tabId,
         url,
         checkedAt: Date.now(),
@@ -1750,7 +1829,10 @@ chrome.runtime.onMessage.addListener(
 
       case 'CHECK_COPILOT_STATUS':
         respondAsync(
-          checkCopilotStatus(Boolean(message.openIfClosed)).then((copilotStatus) => ({
+          checkCopilotStatus(
+            Boolean(message.openIfClosed),
+            Boolean(message.reloadTab)
+          ).then((copilotStatus) => ({
             ok: true,
             copilotStatus,
           }))

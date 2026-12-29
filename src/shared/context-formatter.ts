@@ -653,53 +653,131 @@ export function parseStructuredEmailResponse(
   return { [fallbackKey]: trimmed };
 }
 
+const TIMEFRAME_LABELS: Record<string, string> = {
+  '7d': 'Last 7 days',
+  '30d': 'Last 30 days',
+  '90d': 'Last 90 days',
+  all: 'All time',
+};
+
+function formatBreakdownLine(title: string, record: Record<string, number>): string | null {
+  const entries = Object.entries(record).sort((a, b) => b[1] - a[1]);
+  if (entries.length === 0) return null;
+  return `- ${title}: ${entries.map(([k, v]) => `${k} (${v})`).join(', ')}`;
+}
+
 /**
- * Formats a portfolio of all tickets assigned to the current user into a concise,
- * structured prompt block within `maxChars`.
+ * Formats a portfolio of the current user's Jira activity (assigned, escalated,
+ * resolved, status-changed, and worklog-authored tickets + changelog actions +
+ * exact pre-computed report KPIs) into a structured prompt block within `maxChars`.
  */
 export function formatMyTicketsContextForPrompt(
   ctx: MyTicketsContext,
   maxChars: number
 ): string {
-  const header = [
-    '## My Assigned Jira Tickets',
+  const headerLines = [
+    '## My Jira Activity & Cases',
     `Site: ${ctx.siteOrigin}`,
+    ...(ctx.currentUser?.displayName ? [`User: ${ctx.currentUser.displayName}`] : []),
+    ...(ctx.timeframe ? [`Timeframe: ${TIMEFRAME_LABELS[ctx.timeframe] ?? ctx.timeframe}`] : []),
     `Total Included: ${ctx.tickets.length} (of ${ctx.totalCount})`,
     `Captured At: ${new Date(ctx.capturedAt).toISOString()}`,
-  ].join('\n');
+  ];
+  const header = headerLines.join('\n');
 
   if (ctx.tickets.length === 0) {
-    return `${header}\n\nNo tickets are currently assigned to you.`;
+    return `${header}\n\nNo tickets matched your activity for this timeframe.`;
   }
 
-  // Group counts by status for quick overview
-  const statusCounts = new Map<string, number>();
-  for (const t of ctx.tickets) {
-    const s = t.status || 'Unknown';
-    statusCounts.set(s, (statusCounts.get(s) ?? 0) + 1);
+  const sections: string[] = [header, ''];
+
+  if (ctx.stats) {
+    const s = ctx.stats;
+    sections.push('### Pre-Computed Activity & Report Metrics (exact)');
+    sections.push(`- Total Cases Handled: ${s.totalTouched}`);
+    sections.push(`- Currently Assigned to Me: ${s.currentlyAssigned}`);
+    sections.push(`- Resolved / Closed: ${s.resolvedCount}`);
+    sections.push(`- Open / In Progress: ${s.openCount}`);
+    sections.push(`- Escalated / Reassigned Away: ${s.escalatedOrReassignedCount}`);
+    const escLine = formatBreakdownLine('Escalated To', s.escalatedToBreakdown);
+    if (escLine) sections.push(escLine);
+    sections.push(`- My Comments Written: ${s.myCommentsCount}`);
+    sections.push(`- My Status Transitions: ${s.myTransitionsCount}`);
+    if (s.myWorklogMinutes > 0) {
+      sections.push(`- My Time Logged: ${s.myWorklogMinutes} min (${(s.myWorklogMinutes / 60).toFixed(1)}h)`);
+    }
+    const statusLine = formatBreakdownLine('By Status', s.byStatus);
+    if (statusLine) sections.push(statusLine);
+    const priorityLine = formatBreakdownLine('By Priority', s.byPriority);
+    if (priorityLine) sections.push(priorityLine);
+    const projectLine = formatBreakdownLine('By Project', s.byProject);
+    if (projectLine) sections.push(projectLine);
+    const typeLine = formatBreakdownLine('By Type', s.byIssueType);
+    if (typeLine) sections.push(typeLine);
+    sections.push('');
+  } else {
+    // Legacy/minimal fallback: group counts by status
+    const statusCounts = new Map<string, number>();
+    for (const t of ctx.tickets) {
+      const status = t.status || 'Unknown';
+      statusCounts.set(status, (statusCounts.get(status) ?? 0) + 1);
+    }
+    const overview = Array.from(statusCounts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .map(([status, n]) => `- ${status}: ${n}`)
+      .join('\n');
+    sections.push('### Status Breakdown', overview, '');
   }
-  const overview = Array.from(statusCounts.entries())
-    .sort((a, b) => b[1] - a[1])
-    .map(([s, n]) => `- ${s}: ${n}`)
-    .join('\n');
 
-  const lines: string[] = [header, '', '### Status Breakdown', overview, '', '### Tickets'];
+  sections.push('### Tickets');
 
+  const lines: string[] = [...sections];
   let currentLen = lines.join('\n').length;
+
   for (const t of ctx.tickets) {
+    const roleTag = t.escalatedTo
+      ? `Escalated -> ${t.escalatedTo}${t.escalatedAt ? ` (${t.escalatedAt.slice(0, 10)})` : ''}`
+      : t.isAssignedToMe === false
+        ? 'Contributed'
+        : t.isAssignedToMe === true
+          ? 'Assigned'
+          : '';
+
     const metaParts = [
       `**${t.key}**`,
+      roleTag,
       t.status,
       t.priority ? `Priority: ${t.priority}` : '',
       t.issueType ? `Type: ${t.issueType}` : '',
       t.project ? `Project: ${t.project}` : '',
       t.updated ? `Updated: ${t.updated.slice(0, 10)}` : '',
+      t.resolvedAt ? `Resolved: ${t.resolvedAt.slice(0, 10)}` : '',
       t.dueDate ? `Due: ${t.dueDate}` : '',
     ].filter(Boolean);
 
     const blockLines = [`- ${metaParts.join(' | ')}`, `  Summary: ${t.summary}`];
     if (t.reporter) blockLines.push(`  Reporter: ${t.reporter}`);
+    if (t.assignee && t.isAssignedToMe === false) {
+      blockLines.push(`  Current assignee: ${t.assignee}`);
+    }
+    if (t.resolution) blockLines.push(`  Resolution: ${t.resolution}`);
     if (t.labels.length > 0) blockLines.push(`  Labels: ${t.labels.join(', ')}`);
+    if (t.myActions && t.myActions.length > 0) {
+      const compactActions = t.myActions
+        .map((a) => `${a.date.slice(0, 10)} ${a.detail}`)
+        .join('; ');
+      blockLines.push(`  My actions: ${compactActions}`);
+    }
+    if (t.myCommentCount && t.myCommentCount > 0) {
+      blockLines.push(
+        t.lastMyComment
+          ? `  My comments (${t.myCommentCount}): ${t.lastMyComment}`
+          : `  My comments: ${t.myCommentCount}`
+      );
+    }
+    if (t.myTimeSpentSeconds && t.myTimeSpentSeconds > 0) {
+      blockLines.push(`  My time logged: ${Math.round(t.myTimeSpentSeconds / 60)} min`);
+    }
     if (t.descriptionPreview) {
       blockLines.push(`  Description: ${t.descriptionPreview}`);
     }

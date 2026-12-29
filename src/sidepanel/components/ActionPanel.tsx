@@ -14,7 +14,19 @@ import {
   Zap,
 } from 'lucide-react';
 import { EMAIL_TEMPLATES, getEmailTemplate } from '../../shared/email-templates';
-import type { EmailTemplateId, JobResult, PresetId } from '../../shared/types';
+import type {
+  EmailTemplateId,
+  JobResult,
+  MyTicketsTimeframe,
+  PresetId,
+} from '../../shared/types';
+
+const TIMEFRAME_OPTIONS: Array<{ value: MyTicketsTimeframe; label: string }> = [
+  { value: '7d', label: 'Last 7 days' },
+  { value: '30d', label: 'Last 30 days' },
+  { value: '90d', label: 'Last 90 days' },
+  { value: 'all', label: 'All time' },
+];
 
 interface ActionPanelProps {
   isLocked: boolean;
@@ -26,7 +38,8 @@ interface ActionPanelProps {
     presetId: PresetId,
     customQuestion?: string,
     templateId?: EmailTemplateId,
-    includeProbing?: boolean
+    includeProbing?: boolean,
+    timeframe?: MyTicketsTimeframe
   ) => void;
 }
 
@@ -45,6 +58,7 @@ export function ActionPanel({
   const [internalNotes, setInternalNotes] = useState('');
   const [question, setQuestion] = useState('');
   const [myTicketsQuestion, setMyTicketsQuestion] = useState('');
+  const [timeframe, setTimeframe] = useState<MyTicketsTimeframe>('30d');
   const lastClearedJobIdRef = useRef<string | null>(lastResult?.jobId ?? null);
 
   useEffect(() => {
@@ -89,7 +103,13 @@ export function ActionPanel({
 
   const handleSubmitMyTickets = () => {
     if (myTicketsBlocked) return;
-    onRunPreset('my-tickets', myTicketsQuestion.trim() || undefined);
+    onRunPreset(
+      'my-tickets',
+      myTicketsQuestion.trim() || undefined,
+      undefined,
+      undefined,
+      timeframe
+    );
   };
 
   return (
@@ -318,8 +338,42 @@ export function ActionPanel({
           </Tabs.Content>
 
           <Tabs.Content value="my-tickets" className="space-y-2.5 outline-none">
+            <div className="space-y-1">
+              <label className="block text-[10px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                Timeframe
+              </label>
+              <Select.Root
+                value={timeframe}
+                onValueChange={(v) => setTimeframe(v as MyTicketsTimeframe)}
+                disabled={isLocked}
+              >
+                <Select.Trigger className="flex w-full items-center justify-between gap-2 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-blue-500 focus:outline-none disabled:bg-slate-100 disabled:text-slate-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:disabled:bg-slate-800/50 dark:disabled:text-slate-500">
+                  <span className="truncate font-medium">
+                    <Select.Value />
+                  </span>
+                  <Select.Icon>
+                    <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                  </Select.Icon>
+                </Select.Trigger>
+                <Select.Portal>
+                  <Select.Content className="z-[60] overflow-hidden rounded-lg border border-slate-200 bg-white shadow-lg dark:border-slate-700 dark:bg-slate-800">
+                    <Select.Viewport className="p-1">
+                      {TIMEFRAME_OPTIONS.map((opt) => (
+                        <Select.Item
+                          key={opt.value}
+                          value={opt.value}
+                          className="cursor-pointer rounded-md px-2.5 py-1.5 text-xs text-slate-800 outline-none data-[highlighted]:bg-blue-50 data-[highlighted]:text-blue-700 dark:text-slate-100 dark:data-[highlighted]:bg-blue-950/70 dark:data-[highlighted]:text-blue-300"
+                        >
+                          <Select.ItemText>{opt.label}</Select.ItemText>
+                        </Select.Item>
+                      ))}
+                    </Select.Viewport>
+                  </Select.Content>
+                </Select.Portal>
+              </Select.Root>
+            </div>
             <p className="text-[11px] leading-snug text-slate-600 dark:text-slate-400">
-              Loads all tickets assigned to you (paginated) from any Jira tab.
+              Pulls assigned, resolved, escalated &amp; worked cases with changelog history, comments, worklogs, and exact report KPIs.
             </p>
             <textarea
               rows={3}
@@ -332,7 +386,7 @@ export function ActionPanel({
                   handleSubmitMyTickets();
                 }
               }}
-              placeholder="Optional: summarize urgent tickets, blockers, or status update... (Enter to send, Shift+Enter for new line)"
+              placeholder="Leave blank for a full Case Handling Report, or ask anything... (Enter to send, Shift+Enter for new line)"
               className="w-full resize-y rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 disabled:bg-slate-100 disabled:text-slate-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:disabled:bg-slate-800/60 dark:disabled:text-slate-500"
             />
             <button
@@ -350,7 +404,7 @@ export function ActionPanel({
               ) : (
                 <>
                   <Briefcase className="h-3.5 w-3.5" />
-                  Ask Across My Tickets
+                  Ask / Build Report
                 </>
               )}
             </button>

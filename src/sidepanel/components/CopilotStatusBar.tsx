@@ -5,8 +5,10 @@ import type { CopilotStatus } from '../../shared/types';
 interface CopilotStatusBarProps {
   status: CopilotStatus;
   isLocked: boolean;
+  hasActiveJob: boolean;
   onRecheck: () => void;
   onConnect: () => void;
+  onReloadCopilot: () => void;
   onFocusCopilot: () => void;
   onNewChat: () => void;
 }
@@ -14,8 +16,10 @@ interface CopilotStatusBarProps {
 export function CopilotStatusBar({
   status,
   isLocked,
+  hasActiveJob,
   onRecheck,
   onConnect,
+  onReloadCopilot,
   onFocusCopilot,
   onNewChat,
 }: CopilotStatusBarProps) {
@@ -110,10 +114,22 @@ export function CopilotStatusBar({
           </button>
         )}
 
+        {(status.state === 'error' || status.state === 'loading') && (
+          <button
+            type="button"
+            disabled={hasActiveJob || isBusyChecking}
+            onClick={onReloadCopilot}
+            title="Reload background Copilot tab"
+            className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[10px] font-semibold text-slate-700 transition hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+          >
+            Reload
+          </button>
+        )}
+
         {status.state === 'error' && (
           <button
             type="button"
-            disabled={isLocked}
+            disabled={hasActiveJob || isBusyChecking}
             onClick={onFocusCopilot}
             className="rounded bg-rose-600 px-2 py-0.5 text-[10px] font-semibold text-white transition hover:bg-rose-700 disabled:opacity-50 dark:bg-rose-500 dark:text-white dark:hover:bg-rose-400"
           >
@@ -123,7 +139,7 @@ export function CopilotStatusBar({
 
         <button
           type="button"
-          disabled={isLocked || isBusyChecking}
+          disabled={hasActiveJob || isBusyChecking}
           onClick={onRecheck}
           aria-label="Recheck Copilot connection"
           title="Recheck Copilot connection"

@@ -82,8 +82,10 @@ export function App() {
         <CopilotStatusBar
           status={copilotStatus}
           isLocked={isBusy}
+          hasActiveJob={isLocked}
           onRecheck={() => void checkCopilotStatus(false)}
           onConnect={() => void checkCopilotStatus(true)}
+          onReloadCopilot={() => void checkCopilotStatus(true, true)}
           onFocusCopilot={() => void focusCopilotTab()}
           onNewChat={() => void startNewCopilotChat()}
         />
@@ -102,8 +104,8 @@ export function App() {
           isJiraTab={isJiraTab}
           isCopilotConnected={isCopilotConnected}
           lastResult={lastResult}
-          onRunPreset={(presetId, customQuestion, templateId, includeProbing) =>
-            void runPreset(presetId, customQuestion, templateId, includeProbing)
+          onRunPreset={(presetId, customQuestion, templateId, includeProbing, timeframe) =>
+            void runPreset(presetId, customQuestion, templateId, includeProbing, timeframe)
           }
         />
 

@@ -114,13 +114,21 @@ export function buildPromptForMyTickets(
   const formatted = formatMyTicketsContextForPrompt(ctx, settings.maxContextChars);
   const question =
     (customQuestion ?? '').trim() ||
-    'Give me a concise overview of all tickets assigned to me, grouped by status and priority, highlighting urgent items, blockers, and suggested next actions.';
+    [
+      'Build a structured **Case Handling Report** covering this timeframe using these sections:',
+      '1. **Executive Summary** (use the exact pre-computed metrics — do not recount or estimate)',
+      '2. **Resolved / Closed Cases**',
+      '3. **Escalations & Handoffs** (who cases were escalated/reassigned to and when)',
+      '4. **Open / Pending Cases & Blockers**',
+      '5. **Key Activity Highlights** (status transitions, comments, time logged, notable patterns)',
+    ].join('\n');
 
   return [
-    'You are an assistant with visibility into all Jira tickets assigned to the user.',
+    'You are an assistant building accurate Jira case handling reports from the user\'s complete Jira activity (assigned, resolved, escalated/reassigned, status-changed, and worklog-authored tickets).',
+    'Always cite the exact numbers from the "Pre-Computed Activity & Report Metrics" section when reporting counts.',
     'Format your response in clean Markdown (headings, bullet lists, and tables where helpful).',
     '',
-    '### User Question',
+    '### User Question / Report Request',
     question,
     '',
     '---',

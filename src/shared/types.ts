@@ -165,6 +165,14 @@ export interface ChatSessionState {
   copilotTabId: number | null;
 }
 
+export type MyTicketsTimeframe = '7d' | '30d' | '90d' | 'all';
+
+export interface MyTicketAction {
+  date: string;
+  type: 'status' | 'escalation' | 'priority' | 'resolution';
+  detail: string;
+}
+
 export interface MyTicketSummary {
   key: string;
   summary: string;
@@ -173,18 +181,47 @@ export interface MyTicketSummary {
   issueType: string;
   project: string;
   reporter: string;
+  assignee?: string;
   created: string;
   updated: string;
+  resolution?: string;
+  resolvedAt?: string;
   dueDate?: string;
   labels: string[];
   descriptionPreview?: string;
   latestComment?: string;
+  isAssignedToMe?: boolean;
+  escalatedTo?: string;
+  escalatedAt?: string;
+  myCommentCount?: number;
+  lastMyComment?: string;
+  myTimeSpentSeconds?: number;
+  myActions?: MyTicketAction[];
+}
+
+export interface MyTicketsStats {
+  totalTouched: number;
+  currentlyAssigned: number;
+  resolvedCount: number;
+  openCount: number;
+  escalatedOrReassignedCount: number;
+  myCommentsCount: number;
+  myTransitionsCount: number;
+  myWorklogMinutes: number;
+  escalatedToBreakdown: Record<string, number>;
+  byStatus: Record<string, number>;
+  byPriority: Record<string, number>;
+  byProject: Record<string, number>;
+  byIssueType: Record<string, number>;
 }
 
 export interface MyTicketsContext {
   siteOrigin: string;
+  timeframe?: MyTicketsTimeframe;
+  currentUser?: JiraUserInfo;
   totalCount: number;
   capturedAt: number;
+  stats?: MyTicketsStats;
   tickets: MyTicketSummary[];
 }
 
@@ -230,12 +267,13 @@ export type PanelToBackgroundMessage =
       customQuestion?: string;
       templateId?: EmailTemplateId;
       includeProbing?: boolean;
+      timeframe?: MyTicketsTimeframe;
       refreshContext?: boolean;
     }
   | { type: 'CANCEL_JOB' }
   | { type: 'FOCUS_COPILOT_TAB' }
   | { type: 'NEW_COPILOT_CHAT' }
-  | { type: 'CHECK_COPILOT_STATUS'; openIfClosed?: boolean }
+  | { type: 'CHECK_COPILOT_STATUS'; openIfClosed?: boolean; reloadTab?: boolean }
   | { type: 'CLEAR_STATUS' }
   | { type: 'CLEAR_RESULTS' }
   | { type: 'GET_LOGS' }
@@ -256,7 +294,7 @@ export interface StateUpdatedMessage {
 // Service Worker <-> Jira Content Script messages
 export type BackgroundToJiraMessage =
   | { type: 'JIRA_COLLECT_CONTEXT'; lightweight?: boolean }
-  | { type: 'JIRA_COLLECT_MY_TICKETS'; maxTickets?: number }
+  | { type: 'JIRA_COLLECT_MY_TICKETS'; maxTickets?: number; timeframe?: MyTicketsTimeframe }
   | {
       type: 'JIRA_FILL_CUSTOMER_REPLY';
       html: string;

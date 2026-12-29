@@ -8,6 +8,7 @@ import type {
   JiraTicketContext,
   JobResult,
   LockState,
+  MyTicketsTimeframe,
   PresetId,
   StateUpdatedMessage,
 } from '../shared/types';
@@ -116,7 +117,8 @@ export function useExtensionState() {
       presetId: PresetId,
       customQuestion?: string,
       templateId?: EmailTemplateId,
-      includeProbing?: boolean
+      includeProbing?: boolean,
+      timeframe?: MyTicketsTimeframe
     ) => {
       setLocalError(null);
       const res = (await chrome.runtime.sendMessage({
@@ -125,6 +127,7 @@ export function useExtensionState() {
         customQuestion,
         templateId,
         includeProbing,
+        timeframe,
         refreshContext: true,
       })) as { ok?: boolean; error?: string };
       if (res && res.ok === false && res.error) {
@@ -152,20 +155,24 @@ export function useExtensionState() {
     }
   }, []);
 
-  const checkCopilotStatus = useCallback(async (openIfClosed = false) => {
-    setCopilotStatus((prev) => ({
-      ...prev,
-      state: 'checking',
-      message: 'Checking Copilot...',
-    }));
-    const res = (await chrome.runtime.sendMessage({
-      type: 'CHECK_COPILOT_STATUS',
-      openIfClosed,
-    })) as { ok?: boolean; copilotStatus?: CopilotStatus };
-    if (res?.copilotStatus) {
-      setCopilotStatus(res.copilotStatus);
-    }
-  }, []);
+  const checkCopilotStatus = useCallback(
+    async (openIfClosed = false, reloadTab = false) => {
+      setCopilotStatus((prev) => ({
+        ...prev,
+        state: 'checking',
+        message: reloadTab ? 'Reloading Copilot tab...' : 'Checking Copilot...',
+      }));
+      const res = (await chrome.runtime.sendMessage({
+        type: 'CHECK_COPILOT_STATUS',
+        openIfClosed,
+        reloadTab,
+      })) as { ok?: boolean; copilotStatus?: CopilotStatus };
+      if (res?.copilotStatus) {
+        setCopilotStatus(res.copilotStatus);
+      }
+    },
+    []
+  );
 
   const clearStatus = useCallback(async () => {
     setLocalError(null);

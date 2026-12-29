@@ -18,8 +18,11 @@ import type {
   JiraFillCustomerReplyResponse,
   JiraTicketContext,
   JiraUserInfo,
+  MyTicketAction,
   MyTicketSummary,
   MyTicketsContext,
+  MyTicketsStats,
+  MyTicketsTimeframe,
   TicketImageMeta,
   TicketImagePayload,
 } from '../shared/types';
@@ -357,25 +360,76 @@ async function fetchAllChangelog(
   };
 }
 
+interface RawJiraUser {
+  accountId?: string;
+  displayName?: string;
+  emailAddress?: string;
+}
+
+interface RawChangelogHistory {
+  created?: string;
+  author?: RawJiraUser;
+  items?: Array<{
+    field?: string;
+    from?: string | null;
+    fromString?: string | null;
+    to?: string | null;
+    toString?: string | null;
+  }>;
+}
+
 interface RawSearchIssue {
   key?: string;
+  changelog?: { histories?: RawChangelogHistory[] };
   fields?: {
     summary?: string;
-    status?: { name?: string };
+    status?: { name?: string; statusCategory?: { key?: string } };
     priority?: { name?: string };
     issuetype?: { name?: string };
     project?: { name?: string; key?: string };
-    reporter?: { displayName?: string };
+    reporter?: RawJiraUser;
+    assignee?: RawJiraUser | null;
     created?: string;
     updated?: string;
+    resolutiondate?: string | null;
+    resolution?: { name?: string } | null;
     duedate?: string;
     labels?: string[];
     description?: unknown;
-    comment?: { comments?: Array<{ author?: { displayName?: string }; body?: unknown; created?: string }> };
+    comment?: {
+      comments?: Array<{
+        author?: RawJiraUser;
+        body?: unknown;
+        created?: string;
+      }>;
+    };
+    worklog?: {
+      worklogs?: Array<{
+        author?: RawJiraUser;
+        timeSpentSeconds?: number;
+        started?: string;
+      }>;
+    };
+    timespent?: number | null;
   };
 }
 
-function mapRawIssueToSummary(issue: RawSearchIssue): MyTicketSummary | null {
+function isSameJiraUser(a?: RawJiraUser | null, b?: JiraUserInfo): boolean {
+  if (!a || !b) return false;
+  if (a.accountId && b.accountId) return a.accountId === b.accountId;
+  if (a.emailAddress && b.emailAddress) {
+    return a.emailAddress.toLowerCase() === b.emailAddress.toLowerCase();
+  }
+  if (a.displayName && b.displayName) {
+    return a.displayName.toLowerCase() === b.displayName.toLowerCase();
+  }
+  return false;
+}
+
+function mapRawIssueToSummary(
+  issue: RawSearchIssue,
+  currentUser?: JiraUserInfo
+): MyTicketSummary | null {
   if (!issue.key) return null;
   const f = issue.fields ?? {};
   const descText = adfToPlainText(f.description).replace(/\s+/g, ' ').trim();
@@ -388,6 +442,120 @@ function mapRawIssueToSummary(issue: RawSearchIssue): MyTicketSummary | null {
     ? `${lastCommentObj?.author?.displayName ?? 'User'} (${(lastCommentObj?.created ?? '').slice(0, 10)}): ${lastCommentText.slice(0, 220)}`
     : undefined;
 
+  // User's own comments
+  const myComments = currentUser
+    ? comments.filter((c) => isSameJiraUser(c.author, currentUser))
+    : [];
+  const lastMyCommentObj = myComments.length > 0 ? myComments[myComments.length - 1] : undefined;
+  const lastMyCommentText = lastMyCommentObj
+    ? adfToPlainText(lastMyCommentObj.body).replace(/\s+/g, ' ').trim()
+    : '';
+  const lastMyComment = lastMyCommentText
+    ? `(${(lastMyCommentObj?.created ?? '').slice(0, 10)}) ${lastMyCommentText.slice(0, 180)}`
+    : undefined;
+
+  // User's own worklogs
+  const worklogs = Array.isArray(f.worklog?.worklogs) ? f.worklog.worklogs : [];
+  let myTimeSpentSeconds = 0;
+  for (const wl of worklogs) {
+    if (isSameJiraUser(wl.author, currentUser) && typeof wl.timeSpentSeconds === 'number') {
+      myTimeSpentSeconds += wl.timeSpentSeconds;
+    }
+  }
+
+  // Current assignment check
+  const isAssignedToMe = currentUser
+    ? isSameJiraUser(f.assignee, currentUser)
+    : undefined;
+
+  // Changelog actions performed by current user (status transitions, escalations/handoffs, priority, resolution)
+  const histories = Array.isArray(issue.changelog?.histories)
+    ? [...issue.changelog.histories]
+    : [];
+  histories.sort((a, b) => (a.created ?? '').localeCompare(b.created ?? ''));
+
+  const myActionsAll: MyTicketAction[] = [];
+  let escalatedTo: string | undefined;
+  let escalatedAt: string | undefined;
+
+  for (const h of histories) {
+    const items = Array.isArray(h.items) ? h.items : [];
+    const date = h.created ?? '';
+    const authoredByMe = isSameJiraUser(h.author, currentUser);
+
+    for (const item of items) {
+      const field = (item.field ?? '').toLowerCase();
+      const fromVal = item.fromString ?? 'Unassigned';
+      const toVal = item.toString ?? 'Unassigned';
+
+      // Track escalation / handoff away from current user (whether performed by me or reassigned away by a lead)
+      if (field === 'assignee' && currentUser) {
+        const myId = currentUser.accountId;
+        const myName = currentUser.displayName?.toLowerCase();
+        const fromIsMe =
+          (myId && item.from === myId) ||
+          (myName && (item.fromString ?? '').toLowerCase() === myName);
+        const toIsMe =
+          (myId && item.to === myId) ||
+          (myName && (item.toString ?? '').toLowerCase() === myName);
+
+        if (fromIsMe && !toIsMe && item.toString) {
+          escalatedTo = item.toString;
+          escalatedAt = date;
+          if (authoredByMe) {
+            myActionsAll.push({
+              date,
+              type: 'escalation',
+              detail: `Reassigned ${fromVal} -> ${toVal}`,
+            });
+          }
+          continue;
+        }
+        if (authoredByMe && !toIsMe && item.toString) {
+          escalatedTo = item.toString;
+          escalatedAt = date;
+          myActionsAll.push({
+            date,
+            type: 'escalation',
+            detail: `Assigned ${fromVal} -> ${toVal}`,
+          });
+          continue;
+        }
+      }
+
+      if (!authoredByMe) continue;
+
+      if (field === 'status') {
+        myActionsAll.push({
+          date,
+          type: 'status',
+          detail: `Status ${item.fromString ?? '?'} -> ${item.toString ?? '?'}`,
+        });
+      } else if (field === 'priority') {
+        myActionsAll.push({
+          date,
+          type: 'priority',
+          detail: `Priority ${item.fromString ?? '?'} -> ${item.toString ?? '?'}`,
+        });
+      } else if (field === 'resolution') {
+        myActionsAll.push({
+          date,
+          type: 'resolution',
+          detail: `Resolution -> ${item.toString ?? 'Cleared'}`,
+        });
+      }
+    }
+  }
+
+  // If currently reassigned to me, clear stale escalation flag
+  if (isAssignedToMe) {
+    escalatedTo = undefined;
+    escalatedAt = undefined;
+  }
+
+  // Cap per-ticket actions to the 8 most recent entries to keep prompt budget tight
+  const myActions = myActionsAll.slice(-8);
+
   return {
     key: issue.key,
     summary: f.summary ?? '(No summary)',
@@ -396,18 +564,122 @@ function mapRawIssueToSummary(issue: RawSearchIssue): MyTicketSummary | null {
     issueType: f.issuetype?.name ?? '',
     project: f.project?.name ?? f.project?.key ?? '',
     reporter: f.reporter?.displayName ?? '',
+    assignee: f.assignee?.displayName ?? undefined,
     created: f.created ?? '',
     updated: f.updated ?? '',
+    resolution: f.resolution?.name ?? undefined,
+    resolvedAt: f.resolutiondate ?? undefined,
     dueDate: f.duedate ?? undefined,
     labels: Array.isArray(f.labels) ? f.labels.map(String) : [],
-    descriptionPreview: descText ? descText.slice(0, 280) : undefined,
+    descriptionPreview: descText ? descText.slice(0, 240) : undefined,
     latestComment,
+    isAssignedToMe,
+    escalatedTo,
+    escalatedAt,
+    myCommentCount: myComments.length,
+    lastMyComment,
+    myTimeSpentSeconds,
+    myActions: myActions.length > 0 ? myActions : undefined,
   };
 }
 
-async function collectMyTickets(maxTickets = 150): Promise<JiraCollectMyTicketsResponse> {
+function buildMyTicketsStats(tickets: MyTicketSummary[]): MyTicketsStats {
+  const stats: MyTicketsStats = {
+    totalTouched: tickets.length,
+    currentlyAssigned: 0,
+    resolvedCount: 0,
+    openCount: 0,
+    escalatedOrReassignedCount: 0,
+    myCommentsCount: 0,
+    myTransitionsCount: 0,
+    myWorklogMinutes: 0,
+    escalatedToBreakdown: {},
+    byStatus: {},
+    byPriority: {},
+    byProject: {},
+    byIssueType: {},
+  };
+
+  let totalSeconds = 0;
+  for (const t of tickets) {
+    if (t.isAssignedToMe) stats.currentlyAssigned++;
+
+    const statusLower = t.status.toLowerCase();
+    const isResolved =
+      Boolean(t.resolvedAt) ||
+      Boolean(t.resolution) ||
+      /\b(resolved|closed|done|archived|completed)\b/.test(statusLower);
+    if (isResolved) {
+      stats.resolvedCount++;
+    } else {
+      stats.openCount++;
+    }
+
+    if (t.escalatedTo) {
+      stats.escalatedOrReassignedCount++;
+      stats.escalatedToBreakdown[t.escalatedTo] =
+        (stats.escalatedToBreakdown[t.escalatedTo] ?? 0) + 1;
+    }
+
+    stats.myCommentsCount += t.myCommentCount ?? 0;
+    stats.myTransitionsCount += (t.myActions ?? []).filter((a) => a.type === 'status').length;
+    totalSeconds += t.myTimeSpentSeconds ?? 0;
+
+    const statusKey = t.status || 'Unknown';
+    stats.byStatus[statusKey] = (stats.byStatus[statusKey] ?? 0) + 1;
+    if (t.priority) {
+      stats.byPriority[t.priority] = (stats.byPriority[t.priority] ?? 0) + 1;
+    }
+    if (t.project) {
+      stats.byProject[t.project] = (stats.byProject[t.project] ?? 0) + 1;
+    }
+    if (t.issueType) {
+      stats.byIssueType[t.issueType] = (stats.byIssueType[t.issueType] ?? 0) + 1;
+    }
+  }
+
+  stats.myWorklogMinutes = Math.round(totalSeconds / 60);
+  return stats;
+}
+
+function buildMyTicketsJqlCandidates(timeframe: MyTicketsTimeframe): string[] {
+  const timeClauseMap: Record<MyTicketsTimeframe, string> = {
+    '7d': 'updated >= -7d',
+    '30d': 'updated >= -30d',
+    '90d': 'updated >= -90d',
+    all: '',
+  };
+  const timeClause = timeClauseMap[timeframe] ?? 'updated >= -30d';
+  const withTime = (base: string) =>
+    `${base}${timeClause ? ` AND ${timeClause}` : ''} ORDER BY updated DESC`;
+
+  return [
+    withTime(
+      '(assignee = currentUser() OR assignee WAS currentUser() OR status CHANGED BY currentUser() OR worklogAuthor = currentUser())'
+    ),
+    withTime('(assignee = currentUser() OR assignee WAS currentUser())'),
+    withTime('assignee = currentUser()'),
+  ];
+}
+
+async function collectMyTickets(
+  maxTickets = 150,
+  timeframe: MyTicketsTimeframe = '30d'
+): Promise<JiraCollectMyTicketsResponse> {
   const origin = window.location.origin;
-  const jql = 'assignee = currentUser() ORDER BY updated DESC';
+
+  const myselfData = await fetchJsonSafe(`${origin}/rest/api/3/myself`);
+  let currentUser: JiraUserInfo | undefined;
+  if (myselfData && typeof myselfData === 'object') {
+    const m = myselfData as JiraUserInfo;
+    currentUser = {
+      accountId: m.accountId,
+      displayName: m.displayName,
+      emailAddress: m.emailAddress,
+    };
+  }
+
+  const jqlCandidates = buildMyTicketsJqlCandidates(timeframe);
   const fields = [
     'summary',
     'status',
@@ -415,101 +687,129 @@ async function collectMyTickets(maxTickets = 150): Promise<JiraCollectMyTicketsR
     'issuetype',
     'project',
     'reporter',
+    'assignee',
     'created',
     'updated',
+    'resolutiondate',
+    'resolution',
     'duedate',
     'labels',
     'description',
     'comment',
+    'worklog',
+    'timespent',
   ];
 
-  const collected: MyTicketSummary[] = [];
+  let collected: MyTicketSummary[] = [];
   let totalCount = 0;
-  let usedModernEndpoint = true;
 
-  // Try modern Jira Cloud /rest/api/3/search/jql endpoint with nextPageToken pagination
-  let nextPageToken: string | undefined;
-  for (let page = 0; page < MAX_PAGINATION_PAGES && collected.length < maxTickets; page++) {
-    let res: Response;
-    try {
-      res = await fetch(`${origin}/rest/api/3/search/jql`, {
-        method: 'POST',
-        credentials: 'include',
-        headers: {
-          Accept: 'application/json',
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          jql,
-          fields,
-          maxResults: Math.min(100, maxTickets - collected.length),
-          ...(nextPageToken ? { nextPageToken } : {}),
-        }),
-      });
-    } catch {
-      usedModernEndpoint = false;
-      break;
-    }
+  for (const jql of jqlCandidates) {
+    collected = [];
+    totalCount = 0;
+    let usedModernEndpoint = true;
+    let jqlRejected = false;
 
-    if (res.status === 404 || res.status === 405 || res.status === 410) {
-      usedModernEndpoint = false;
-      break;
-    }
-    if (!res.ok) {
-      throw new Error(`Failed to fetch your assigned tickets (HTTP ${res.status}).`);
-    }
-
-    const data = (await res.json()) as {
-      issues?: RawSearchIssue[];
-      nextPageToken?: string;
-      isLast?: boolean;
-      total?: number;
-    };
-    const issues = Array.isArray(data.issues) ? data.issues : [];
-    for (const issue of issues) {
-      const mapped = mapRawIssueToSummary(issue);
-      if (mapped) collected.push(mapped);
-    }
-    totalCount = typeof data.total === 'number' ? data.total : collected.length;
-    nextPageToken = data.nextPageToken;
-    if (data.isLast || !nextPageToken || issues.length === 0) {
-      break;
-    }
-  }
-
-  // Fallback to legacy /rest/api/3/search with startAt pagination if modern endpoint unavailable
-  if (!usedModernEndpoint) {
-    let startAt = 0;
+    // Try modern Jira Cloud /rest/api/3/search/jql endpoint with nextPageToken pagination
+    let nextPageToken: string | undefined;
     for (let page = 0; page < MAX_PAGINATION_PAGES && collected.length < maxTickets; page++) {
-      const url = `${origin}/rest/api/3/search?jql=${encodeURIComponent(jql)}&startAt=${startAt}&maxResults=${Math.min(100, maxTickets - collected.length)}&fields=${encodeURIComponent(fields.join(','))}`;
-      const res = await fetch(url, {
-        credentials: 'include',
-        headers: { Accept: 'application/json' },
-      });
-      if (!res.ok) {
-        throw new Error(`Failed to fetch your assigned tickets (HTTP ${res.status}).`);
+      let res: Response;
+      try {
+        res = await fetch(`${origin}/rest/api/3/search/jql`, {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            jql,
+            fields,
+            expand: 'changelog',
+            maxResults: Math.min(100, maxTickets - collected.length),
+            ...(nextPageToken ? { nextPageToken } : {}),
+          }),
+        });
+      } catch {
+        usedModernEndpoint = false;
+        break;
       }
+
+      if (res.status === 404 || res.status === 405 || res.status === 410) {
+        usedModernEndpoint = false;
+        break;
+      }
+      if (res.status === 400) {
+        jqlRejected = true;
+        break;
+      }
+      if (!res.ok) {
+        throw new Error(`Failed to fetch your Jira activity (HTTP ${res.status}).`);
+      }
+
       const data = (await res.json()) as {
         issues?: RawSearchIssue[];
+        nextPageToken?: string;
+        isLast?: boolean;
         total?: number;
       };
       const issues = Array.isArray(data.issues) ? data.issues : [];
       for (const issue of issues) {
-        const mapped = mapRawIssueToSummary(issue);
+        const mapped = mapRawIssueToSummary(issue, currentUser);
         if (mapped) collected.push(mapped);
       }
       totalCount = typeof data.total === 'number' ? data.total : collected.length;
-      startAt += issues.length;
-      if (issues.length === 0 || startAt >= totalCount) {
+      nextPageToken = data.nextPageToken;
+      if (data.isLast || !nextPageToken || issues.length === 0) {
         break;
       }
     }
+
+    if (jqlRejected) continue;
+
+    // Fallback to legacy /rest/api/3/search with startAt pagination if modern endpoint unavailable
+    if (!usedModernEndpoint) {
+      let startAt = 0;
+      for (let page = 0; page < MAX_PAGINATION_PAGES && collected.length < maxTickets; page++) {
+        const url = `${origin}/rest/api/3/search?jql=${encodeURIComponent(jql)}&startAt=${startAt}&maxResults=${Math.min(100, maxTickets - collected.length)}&expand=changelog&fields=${encodeURIComponent(fields.join(','))}`;
+        const res = await fetch(url, {
+          credentials: 'include',
+          headers: { Accept: 'application/json' },
+        });
+        if (res.status === 400) {
+          jqlRejected = true;
+          break;
+        }
+        if (!res.ok) {
+          throw new Error(`Failed to fetch your Jira activity (HTTP ${res.status}).`);
+        }
+        const data = (await res.json()) as {
+          issues?: RawSearchIssue[];
+          total?: number;
+        };
+        const issues = Array.isArray(data.issues) ? data.issues : [];
+        for (const issue of issues) {
+          const mapped = mapRawIssueToSummary(issue, currentUser);
+          if (mapped) collected.push(mapped);
+        }
+        totalCount = typeof data.total === 'number' ? data.total : collected.length;
+        startAt += issues.length;
+        if (issues.length === 0 || startAt >= totalCount) {
+          break;
+        }
+      }
+    }
+
+    if (!jqlRejected) break;
   }
 
+  const stats = buildMyTicketsStats(collected);
   const myTickets: MyTicketsContext = {
     siteOrigin: origin,
+    timeframe,
+    currentUser,
     totalCount: Math.max(totalCount, collected.length),
     capturedAt: Date.now(),
+    stats,
     tickets: collected,
   };
 
@@ -1198,7 +1498,7 @@ function install(): void {
       }
 
       if (message.type === 'JIRA_COLLECT_MY_TICKETS') {
-        collectMyTickets(message.maxTickets ?? 150)
+        collectMyTickets(message.maxTickets ?? 150, message.timeframe ?? '30d')
           .then((res) => sendResponse(res))
           .catch((err: unknown) =>
             sendResponse({
