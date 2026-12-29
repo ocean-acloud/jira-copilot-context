@@ -853,25 +853,108 @@ function findDeleteMenuItem(): {
   return { deleteItem, foundMenuItems };
 }
 
-async function confirmDeleteDialog(signal?: AbortSignal): Promise<boolean> {
-  const confirmDeadline = Date.now() + 1800;
-  while (Date.now() < confirmDeadline) {
-    await sleep(150, signal);
-    const dialogButtons = querySelectorAllDeepUnion([
-      '[role="dialog"] button',
-      '[role="alertdialog"] button',
-    ]);
-    const confirmBtn = dialogButtons.find((el): el is HTMLElement => {
-      if (!(el instanceof HTMLElement) || !isElementVisible(el)) return false;
-      const text = getButtonMatchText(el);
-      return /^(?:delete|confirm|yes(?:,\s*delete)?)$/i.test(text);
-    });
-    if (confirmBtn) {
-      triggerButtonClick(confirmBtn);
-      return true;
+function findConfirmDeleteButton(): HTMLElement | null {
+  const candidates = querySelectorAllDeepUnion([
+    '[role="alertdialog"] button.fx-DestructiveButton',
+    '[role="alertdialog"] button[data-appearance="primary"]',
+    '[role="alertdialog"] button',
+    '[role="dialog"] button',
+  ]);
+
+  for (const el of candidates) {
+    if (!(el instanceof HTMLElement)) continue;
+    if ((el as HTMLButtonElement).disabled) continue;
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden') continue;
+    const text = getButtonMatchText(el);
+    const isDestructive =
+      el.classList.contains('fx-DestructiveButton') &&
+      el.closest('[role="alertdialog"]') !== null;
+    if (isDestructive || /^(?:delete|confirm|yes(?:,\s*delete)?)$/i.test(text)) {
+      return el;
     }
   }
-  return false;
+  return null;
+}
+
+function hasOpenConfirmDialog(): boolean {
+  const dialogs = querySelectorAllDeepUnion(['[role="alertdialog"]', '[role="dialog"]']);
+  return dialogs.some((el) => {
+    if (!(el instanceof HTMLElement)) return false;
+    const style = window.getComputedStyle(el);
+    return style.display !== 'none' && style.visibility !== 'hidden';
+  });
+}
+
+function confirmDeleteDialog(
+  signal?: AbortSignal,
+  timeoutMs = 4500
+): Promise<boolean> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let observer: MutationObserver | null = null;
+    let intervalId: ReturnType<typeof setInterval> | null = null;
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      observer?.disconnect();
+      observer = null;
+      if (intervalId !== null) {
+        clearInterval(intervalId);
+        intervalId = null;
+      }
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+        timeoutId = null;
+      }
+      signal?.removeEventListener('abort', onAbort);
+    };
+
+    const finish = (confirmed: boolean) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(confirmed);
+    };
+
+    const tryConfirm = () => {
+      const btn = findConfirmDeleteButton();
+      if (btn) {
+        triggerButtonClick(btn);
+        finish(true);
+      }
+    };
+
+    const onAbort = () => finish(false);
+
+    if (signal?.aborted) {
+      finish(false);
+      return;
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    // Check immediately in case dialog is already mounted
+    tryConfirm();
+    if (settled) return;
+
+    // MutationObserver fires unthrottled in inactive background tabs the moment
+    // Fluent UI mounts role="alertdialog".
+    observer = new MutationObserver(() => {
+      tryConfirm();
+    });
+    observer.observe(document.documentElement, {
+      childList: true,
+      subtree: true,
+    });
+
+    intervalId = setInterval(() => {
+      tryConfirm();
+    }, 250);
+
+    timeoutId = setTimeout(() => {
+      finish(false);
+    }, timeoutMs);
+  });
 }
 
 async function deleteCurrentChat(signal?: AbortSignal): Promise<{
@@ -882,6 +965,28 @@ async function deleteCurrentChat(signal?: AbortSignal): Promise<{
   let clickedMenuLabel: string | null = null;
   let foundMenuItems: string[] = [];
   let sidebarFoundMenuItems: string[] = [];
+
+  const finalizeDelete = async (
+    deleteItem: HTMLElement,
+    strategy: string,
+    extra: Record<string, unknown> = {}
+  ) => {
+    const targetLabel = getButtonMatchText(deleteItem);
+    triggerButtonClick(deleteItem);
+    const confirmed = await confirmDeleteDialog(signal);
+    if (!confirmed && hasOpenConfirmDialog()) {
+      return {
+        deleted: false,
+        reason: 'Delete confirmation dialog did not confirm.',
+        diagnostics: { strategy, targetLabel, confirmed, ...extra },
+      };
+    }
+    await sleep(650, signal);
+    return {
+      deleted: true,
+      diagnostics: { strategy, targetLabel, confirmed, ...extra },
+    };
+  };
 
   // Strategy 1: Header "More actions" menu
   const menuBtn = findHeaderMoreActionsButton();
@@ -894,14 +999,9 @@ async function deleteCurrentChat(signal?: AbortSignal): Promise<{
     foundMenuItems = headerResult.foundMenuItems;
 
     if (headerResult.deleteItem) {
-      const targetLabel = getButtonMatchText(headerResult.deleteItem);
-      triggerButtonClick(headerResult.deleteItem);
-      const confirmed = await confirmDeleteDialog(signal);
-      await sleep(650, signal);
-      return {
-        deleted: true,
-        diagnostics: { strategy: 'header', clickedMenuLabel, targetLabel, confirmed },
-      };
+      return await finalizeDelete(headerResult.deleteItem, 'header', {
+        clickedMenuLabel,
+      });
     }
 
     dispatchEscapeKey();
@@ -934,14 +1034,7 @@ async function deleteCurrentChat(signal?: AbortSignal): Promise<{
       return /\bdelete\b/i.test(label) && !/\b(cancel|undelete)\b/i.test(label);
     });
     if (directDelete) {
-      const targetLabel = getButtonMatchText(directDelete);
-      triggerButtonClick(directDelete);
-      const confirmed = await confirmDeleteDialog(signal);
-      await sleep(650, signal);
-      return {
-        deleted: true,
-        diagnostics: { strategy: 'sidebar-direct', targetLabel, confirmed },
-      };
+      return await finalizeDelete(directDelete, 'sidebar-direct');
     }
 
     if (actionButtons.length > 0) {
@@ -951,19 +1044,9 @@ async function deleteCurrentChat(signal?: AbortSignal): Promise<{
       sidebarFoundMenuItems = sidebarResult.foundMenuItems;
 
       if (sidebarResult.deleteItem) {
-        const targetLabel = getButtonMatchText(sidebarResult.deleteItem);
-        triggerButtonClick(sidebarResult.deleteItem);
-        const confirmed = await confirmDeleteDialog(signal);
-        await sleep(650, signal);
-        return {
-          deleted: true,
-          diagnostics: {
-            strategy: 'sidebar-menu',
-            clickedMenuLabel: describeElement(actionButtons[0]),
-            targetLabel,
-            confirmed,
-          },
-        };
+        return await finalizeDelete(sidebarResult.deleteItem, 'sidebar-menu', {
+          clickedMenuLabel: describeElement(actionButtons[0]),
+        });
       }
 
       dispatchEscapeKey();
