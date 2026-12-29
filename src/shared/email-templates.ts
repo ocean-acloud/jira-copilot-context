@@ -60,6 +60,29 @@ export const EMAIL_TEMPLATES: EmailTemplateDefinition[] = [
     ],
   },
   {
+    id: 'status-follow-up',
+    name: 'Current Status Follow Up',
+    description:
+      'AI-drafted update summarizing current ticket progress, next steps, and any pending customer action.',
+    requiresCopilot: true,
+    hasCustomerMention: true,
+    greetingPrefix: 'Hi ',
+    dynamicFields: [
+      {
+        key: 'currentStatus',
+        label: 'Current status & progress',
+        instruction:
+          'Write a concise, factual summary of the current ticket status, investigation progress, and latest actions taken based on comments, changelog, HTTP data, and all attached images.',
+      },
+      {
+        key: 'nextStepsOrNeeded',
+        label: 'Next steps / Action required',
+        instruction:
+          'Write clear bullet points covering the next steps our team is taking and/or any specific update, confirmation, or information needed from the customer.',
+      },
+    ],
+  },
+  {
     id: 'first-follow-up',
     name: '1st Follow Up',
     description: 'Polite initial check-in asking for any updates from the customer.',
@@ -336,6 +359,49 @@ export function renderEmailTemplate(
       ].join('\n\n');
 
       return wrapWithGreeting('Hello ', bodyMd, bodyHtml, bodyPlain);
+    }
+
+    case 'status-follow-up': {
+      const currentStatus = cleanVal(
+        dynamicValues?.currentStatus,
+        `We are continuing to work on "${summary}" and will share a further update as soon as progress is made.`
+      );
+      const nextSteps = cleanVal(
+        dynamicValues?.nextStepsOrNeeded,
+        '- Please let us know if you have any updates or additional details from your side.'
+      );
+
+      const bodyMd = [
+        'Hope you are doing well.',
+        'I wanted to share a quick update on the current status of this ticket:',
+        '**Current Status:**',
+        currentStatus,
+        '**Next Steps / Action Required:**',
+        nextSteps,
+        'Please feel free to reach out if you have any questions or concerns. Looking forward to your update.',
+      ].join('\n\n');
+
+      const bodyHtml = [
+        '<p>Hope you are doing well.</p>',
+        '<p>I wanted to share a quick update on the current status of this ticket:</p>',
+        '<p><strong>Current Status:</strong></p>',
+        formatTextBlockToHtml(currentStatus),
+        '<p><strong>Next Steps / Action Required:</strong></p>',
+        formatTextBlockToHtml(nextSteps),
+        '<p>Please feel free to reach out if you have any questions or concerns. Looking forward to your update.</p>',
+      ].join('');
+
+      const bodyPlain = [
+        'Hope you are doing well.',
+        'I wanted to share a quick update on the current status of this ticket:',
+        'Current Status:',
+        currentStatus,
+        'Next Steps / Action Required:',
+        nextSteps,
+        'Please feel free to reach out if you have any questions or concerns. Looking forward to your update.',
+      ].join('\n\n');
+
+      return wrapWithGreeting('Hi ', bodyMd, bodyHtml, bodyPlain);
     }
 
     case 'first-follow-up': {
