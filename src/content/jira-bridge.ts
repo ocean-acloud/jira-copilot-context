@@ -19,7 +19,9 @@ import type {
   JiraTicketContext,
   JiraUserInfo,
   MyTicketAction,
+  MyTicketComment,
   MyTicketSummary,
+  MyTicketWorklog,
   MyTicketsContext,
   MyTicketsStats,
   MyTicketsTimeframe,
@@ -408,6 +410,7 @@ interface RawSearchIssue {
         author?: RawJiraUser;
         timeSpentSeconds?: number;
         started?: string;
+        comment?: unknown;
       }>;
     };
     timespent?: number | null;
@@ -439,27 +442,41 @@ function mapRawIssueToSummary(
     ? adfToPlainText(lastCommentObj.body).replace(/\s+/g, ' ').trim()
     : '';
   const latestComment = lastCommentText
-    ? `${lastCommentObj?.author?.displayName ?? 'User'} (${(lastCommentObj?.created ?? '').slice(0, 10)}): ${lastCommentText.slice(0, 220)}`
+    ? `${lastCommentObj?.author?.displayName ?? 'User'} (${(lastCommentObj?.created ?? '').slice(0, 10)}): ${lastCommentText.slice(0, 500)}`
     : undefined;
 
-  // User's own comments
-  const myComments = currentUser
+  // User's own comments (full untruncated text for report export)
+  const myCommentsRaw = currentUser
     ? comments.filter((c) => isSameJiraUser(c.author, currentUser))
     : [];
+  const myComments: MyTicketComment[] = [];
+  for (const c of myCommentsRaw) {
+    const body = adfToPlainText(c.body).replace(/\s+/g, ' ').trim();
+    if (!body) continue;
+    myComments.push({
+      date: c.created ?? '',
+      author: c.author?.displayName ?? currentUser?.displayName ?? 'Me',
+      body,
+    });
+  }
   const lastMyCommentObj = myComments.length > 0 ? myComments[myComments.length - 1] : undefined;
-  const lastMyCommentText = lastMyCommentObj
-    ? adfToPlainText(lastMyCommentObj.body).replace(/\s+/g, ' ').trim()
-    : '';
-  const lastMyComment = lastMyCommentText
-    ? `(${(lastMyCommentObj?.created ?? '').slice(0, 10)}) ${lastMyCommentText.slice(0, 180)}`
+  const lastMyComment = lastMyCommentObj
+    ? `(${lastMyCommentObj.date.slice(0, 10)}) ${lastMyCommentObj.body.slice(0, 220)}`
     : undefined;
 
-  // User's own worklogs
+  // User's own worklogs (full details)
   const worklogs = Array.isArray(f.worklog?.worklogs) ? f.worklog.worklogs : [];
+  const myWorklogs: MyTicketWorklog[] = [];
   let myTimeSpentSeconds = 0;
   for (const wl of worklogs) {
     if (isSameJiraUser(wl.author, currentUser) && typeof wl.timeSpentSeconds === 'number') {
       myTimeSpentSeconds += wl.timeSpentSeconds;
+      const wlComment = adfToPlainText(wl.comment).replace(/\s+/g, ' ').trim();
+      myWorklogs.push({
+        date: wl.started ?? '',
+        minutes: Math.round(wl.timeSpentSeconds / 60),
+        comment: wlComment || undefined,
+      });
     }
   }
 
@@ -553,8 +570,8 @@ function mapRawIssueToSummary(
     escalatedAt = undefined;
   }
 
-  // Cap per-ticket actions to the 8 most recent entries to keep prompt budget tight
-  const myActions = myActionsAll.slice(-8);
+  // Keep ALL actions (zero truncation for report export)
+  const myActions = myActionsAll;
 
   return {
     key: issue.key,
@@ -571,14 +588,16 @@ function mapRawIssueToSummary(
     resolvedAt: f.resolutiondate ?? undefined,
     dueDate: f.duedate ?? undefined,
     labels: Array.isArray(f.labels) ? f.labels.map(String) : [],
-    descriptionPreview: descText ? descText.slice(0, 240) : undefined,
+    descriptionPreview: descText ? descText.slice(0, 1500) : undefined,
     latestComment,
     isAssignedToMe,
     escalatedTo,
     escalatedAt,
-    myCommentCount: myComments.length,
+    myCommentCount: myCommentsRaw.length,
     lastMyComment,
+    myComments: myComments.length > 0 ? myComments : undefined,
     myTimeSpentSeconds,
+    myWorklogs: myWorklogs.length > 0 ? myWorklogs : undefined,
     myActions: myActions.length > 0 ? myActions : undefined,
   };
 }
@@ -655,15 +674,20 @@ function buildMyTicketsJqlCandidates(timeframe: MyTicketsTimeframe): string[] {
 
   return [
     withTime(
-      '(assignee = currentUser() OR assignee WAS currentUser() OR status CHANGED BY currentUser() OR worklogAuthor = currentUser())'
+      '(assignee = currentUser() OR assignee WAS currentUser() OR assignee CHANGED BY currentUser() OR status CHANGED BY currentUser() OR worklogAuthor = currentUser())'
+    ),
+    withTime(
+      '(assignee = currentUser() OR assignee WAS currentUser() OR status CHANGED BY currentUser())'
     ),
     withTime('(assignee = currentUser() OR assignee WAS currentUser())'),
     withTime('assignee = currentUser()'),
   ];
 }
 
+const MAX_MY_TICKETS_PAGES = 20;
+
 async function collectMyTickets(
-  maxTickets = 150,
+  maxTickets = 1000,
   timeframe: MyTicketsTimeframe = '30d'
 ): Promise<JiraCollectMyTicketsResponse> {
   const origin = window.location.origin;
@@ -711,7 +735,7 @@ async function collectMyTickets(
 
     // Try modern Jira Cloud /rest/api/3/search/jql endpoint with nextPageToken pagination
     let nextPageToken: string | undefined;
-    for (let page = 0; page < MAX_PAGINATION_PAGES && collected.length < maxTickets; page++) {
+    for (let page = 0; page < MAX_MY_TICKETS_PAGES && collected.length < maxTickets; page++) {
       let res: Response;
       try {
         res = await fetch(`${origin}/rest/api/3/search/jql`, {
@@ -769,7 +793,7 @@ async function collectMyTickets(
     // Fallback to legacy /rest/api/3/search with startAt pagination if modern endpoint unavailable
     if (!usedModernEndpoint) {
       let startAt = 0;
-      for (let page = 0; page < MAX_PAGINATION_PAGES && collected.length < maxTickets; page++) {
+      for (let page = 0; page < MAX_MY_TICKETS_PAGES && collected.length < maxTickets; page++) {
         const url = `${origin}/rest/api/3/search?jql=${encodeURIComponent(jql)}&startAt=${startAt}&maxResults=${Math.min(100, maxTickets - collected.length)}&expand=changelog&fields=${encodeURIComponent(fields.join(','))}`;
         const res = await fetch(url, {
           credentials: 'include',
@@ -1498,7 +1522,7 @@ function install(): void {
       }
 
       if (message.type === 'JIRA_COLLECT_MY_TICKETS') {
-        collectMyTickets(message.maxTickets ?? 150, message.timeframe ?? '30d')
+        collectMyTickets(message.maxTickets ?? 1000, message.timeframe ?? '30d')
           .then((res) => sendResponse(res))
           .catch((err: unknown) =>
             sendResponse({

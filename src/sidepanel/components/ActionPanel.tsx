@@ -5,6 +5,7 @@ import * as Tabs from '@radix-ui/react-tabs';
 import {
   Briefcase,
   ChevronDown,
+  Download,
   Lock,
   Mail,
   MessageSquareText,
@@ -79,7 +80,7 @@ export function ActionPanel({
     !hasIssueKey ||
     (selectedTemplate.requiresCopilot && !isCopilotConnected);
   const ticketBlocked = isLocked || !hasIssueKey || !isCopilotConnected;
-  const myTicketsBlocked = isLocked || !isJiraTab || !isCopilotConnected;
+  const myTicketsBlocked = isLocked || !isJiraTab;
 
   const handleSubmitEmail = () => {
     if (emailBlocked) return;
@@ -373,7 +374,7 @@ export function ActionPanel({
               </Select.Root>
             </div>
             <p className="text-[11px] leading-snug text-slate-600 dark:text-slate-400">
-              Pulls assigned, resolved, escalated &amp; worked cases with changelog history, comments, worklogs, and exact report KPIs.
+              Exports every assigned, resolved, escalated &amp; worked case (untruncated, with full history, comments, worklogs &amp; KPIs) plus your prompt as a downloadable <code>.md</code> file.
             </p>
             <textarea
               rows={3}
@@ -386,7 +387,7 @@ export function ActionPanel({
                   handleSubmitMyTickets();
                 }
               }}
-              placeholder="Leave blank for a full Case Handling Report, or ask anything... (Enter to send, Shift+Enter for new line)"
+              placeholder="Optional: custom report prompt to include at the top of the .md file... (Enter to download, Shift+Enter for new line)"
               className="w-full resize-y rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 disabled:bg-slate-100 disabled:text-slate-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:disabled:bg-slate-800/60 dark:disabled:text-slate-500"
             />
             <button
@@ -399,12 +400,12 @@ export function ActionPanel({
               {isLocked ? (
                 <>
                   <Lock className="h-3.5 w-3.5" />
-                  Processing...
+                  Exporting...
                 </>
               ) : (
                 <>
-                  <Briefcase className="h-3.5 w-3.5" />
-                  Ask / Build Report
+                  <Download className="h-3.5 w-3.5" />
+                  Download Report Data (.md)
                 </>
               )}
             </button>
@@ -418,14 +419,17 @@ export function ActionPanel({
                 Sign in to Copilot above for AI-drafted templates.
               </p>
             )}
-          {!isLocked && activeTab !== 'fill-template-email' && !isCopilotConnected && (
-            <p className="mt-2 text-center text-[11px] text-amber-600 dark:text-amber-400">
-              Sign in to Copilot above to enable actions.
-            </p>
-          )}
-          {!isLocked && isCopilotConnected && activeTab === 'my-tickets' && !isJiraTab && (
+          {!isLocked &&
+            activeTab !== 'fill-template-email' &&
+            activeTab !== 'my-tickets' &&
+            !isCopilotConnected && (
+              <p className="mt-2 text-center text-[11px] text-amber-600 dark:text-amber-400">
+                Sign in to Copilot above to enable actions.
+              </p>
+            )}
+          {!isLocked && activeTab === 'my-tickets' && !isJiraTab && (
             <p className="mt-2 text-center text-[11px] text-slate-500 dark:text-slate-400">
-              Switch to any Jira tab (*.atlassian.net) to load your tickets.
+              Switch to any Jira tab (*.atlassian.net) to export your cases.
             </p>
           )}
           {!isLocked && activeTab !== 'my-tickets' && !hasIssueKey && (

@@ -179,6 +179,18 @@ export interface MyTicketAction {
   detail: string;
 }
 
+export interface MyTicketComment {
+  date: string;
+  author: string;
+  body: string;
+}
+
+export interface MyTicketWorklog {
+  date: string;
+  minutes: number;
+  comment?: string;
+}
+
 export interface MyTicketSummary {
   key: string;
   summary: string;
@@ -201,7 +213,9 @@ export interface MyTicketSummary {
   escalatedAt?: string;
   myCommentCount?: number;
   lastMyComment?: string;
+  myComments?: MyTicketComment[];
   myTimeSpentSeconds?: number;
+  myWorklogs?: MyTicketWorklog[];
   myActions?: MyTicketAction[];
 }
 

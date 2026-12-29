@@ -4,7 +4,6 @@ import {
   cleanCopilotResponseText,
   extractJiraIssueKey,
   extractMediaFileUuid,
-  formatMyTicketsContextForPrompt,
   formatTicketContextForPrompt,
   markdownToProseMirrorHtml,
   parseStructuredEmailResponse,
@@ -1140,6 +1139,93 @@ async function handleRunPreset(
       return { ok: true, result };
     }
 
+    // --- Local Mine Report Export (no Copilot needed — zero truncation .md download) ---
+    if (isMyTickets) {
+      const myTicketsRes = await sendMessageToTabReliable<
+        JiraCollectMyTicketsResponse | { ok: false; error: string }
+      >(
+        tab.id!,
+        'jira-bridge.js',
+        { type: 'JIRA_COLLECT_MY_TICKETS', maxTickets: 1000, timeframe: myTicketsTimeframe },
+        lockRes.signal
+      );
+
+      if (!myTicketsRes || !('ok' in myTicketsRes) || !myTicketsRes.ok) {
+        throw new Error(
+          myTicketsRes && 'error' in myTicketsRes
+            ? myTicketsRes.error
+            : 'Failed to fetch your Jira activity.'
+        );
+      }
+
+      const mt = myTicketsRes.myTickets;
+      const fullMarkdown = buildPromptForMyTickets(
+        mt,
+        { ...settings, maxContextChars: Number.POSITIVE_INFINITY },
+        message.customQuestion
+      );
+      const dateStamp = new Date().toISOString().slice(0, 10);
+      const filename = `jira-my-report-${myTicketsTimeframe}-${dateStamp}.md`;
+
+      const s = mt.stats;
+      const escalatedTargets = s
+        ? Object.entries(s.escalatedToBreakdown)
+            .sort((a, b) => b[1] - a[1])
+            .map(([name, count]) => `${name} (${count})`)
+            .join(', ')
+        : '';
+
+      const summaryMd = [
+        `### Report Data Exported`,
+        `- **File:** \`${filename}\` (${(fullMarkdown.length / 1024).toFixed(1)} KB, **0 truncation**)`,
+        `- **Timeframe:** ${myTicketsTimeframe === 'all' ? 'All time' : `Last ${myTicketsTimeframe.replace('d', '')} days`}`,
+        `- **Total Cases Included:** ${mt.tickets.length} (of ${mt.totalCount})`,
+        ...(s
+          ? [
+              `- **Currently Assigned:** ${s.currentlyAssigned}`,
+              `- **Resolved / Closed:** ${s.resolvedCount}`,
+              `- **Open / In Progress:** ${s.openCount}`,
+              `- **Escalated / Reassigned Away:** ${s.escalatedOrReassignedCount}${escalatedTargets ? ` (${escalatedTargets})` : ''}`,
+              `- **My Comments Written:** ${s.myCommentsCount}`,
+              `- **My Status Transitions:** ${s.myTransitionsCount}`,
+              ...(s.myWorklogMinutes > 0
+                ? [
+                    `- **My Time Logged:** ${s.myWorklogMinutes} min (${(s.myWorklogMinutes / 60).toFixed(1)}h)`,
+                  ]
+                : []),
+            ]
+          : []),
+        '',
+        'The complete prompt + all untruncated Jira case history has been downloaded to your computer. Attach or paste it into Copilot whenever you want to generate your report.',
+      ].join('\n');
+
+      const result: JobResult = {
+        jobId: lockRes.jobId,
+        feature: message.presetId,
+        promptSent: `[Exported ${filename}]`,
+        imagesSentCount: 0,
+        responseText: summaryMd,
+        completedAt: Date.now(),
+      };
+
+      addLog('sw', 'info', 'MY_TICKETS_EXPORTED', {
+        filename,
+        timeframe: myTicketsTimeframe,
+        ticketCount: mt.tickets.length,
+        totalCount: mt.totalCount,
+        bytes: fullMarkdown.length,
+      });
+
+      await saveSessionLastResult(result);
+      await releaseLock(
+        'completed',
+        `Exported ${mt.tickets.length} case(s) to ${filename}.`,
+        null,
+        { lastResult: result }
+      );
+      return { ok: true, result, downloadFile: { filename, content: fullMarkdown } };
+    }
+
     let prompt: string;
     let images: TicketImagePayload[] = [];
     let contextFile: ContextFileAttachment | undefined;
@@ -1202,43 +1288,7 @@ async function handleRunPreset(
         message.presetId,
         settings,
         message.customQuestion,
-        isMyTickets ? 'your assigned Jira tickets' : tabIssueKey ?? 'this ticket'
-      );
-    } else if (isMyTickets) {
-      const myTicketsRes = await sendMessageToTabReliable<
-        JiraCollectMyTicketsResponse | { ok: false; error: string }
-      >(
-        tab.id!,
-        'jira-bridge.js',
-        { type: 'JIRA_COLLECT_MY_TICKETS', maxTickets: 150, timeframe: myTicketsTimeframe },
-        lockRes.signal
-      );
-
-      if (!myTicketsRes || !('ok' in myTicketsRes) || !myTicketsRes.ok) {
-        throw new Error(
-          myTicketsRes && 'error' in myTicketsRes
-            ? myTicketsRes.error
-            : 'Failed to fetch your assigned tickets from Jira.'
-        );
-      }
-
-      const fullMyText = formatMyTicketsContextForPrompt(
-        myTicketsRes.myTickets,
-        FULL_CONTEXT_MAX_CHARS
-      );
-      if (fullMyText.length > INLINE_CONTEXT_LIMIT) {
-        contextFile = {
-          filename: `jira-my-activity-${myTicketsTimeframe}.txt`,
-          content: fullMyText,
-          mimeType: 'text/plain',
-        };
-      }
-
-      prompt = buildPromptForMyTickets(
-        myTicketsRes.myTickets,
-        settings,
-        message.customQuestion,
-        contextFile?.filename
+        tabIssueKey ?? 'this ticket'
       );
     } else {
       // First turn for this ticket (or after rotating to a new chat):

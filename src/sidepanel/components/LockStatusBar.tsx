@@ -16,7 +16,7 @@ const FEATURE_LABELS: Record<FeatureId, string> = {
   'fill-template-email': 'Generating Template Email',
   'internal-note': 'Generating Internal Note',
   'ask-question': 'Asking Copilot',
-  'my-tickets': 'Asking Across My Tickets',
+  'my-tickets': 'Exporting My Jira Data',
   'fill-page': 'Filling Page Elements',
 };
 

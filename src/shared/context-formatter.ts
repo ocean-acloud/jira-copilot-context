@@ -788,6 +788,7 @@ export function formatMyTicketsContextForPrompt(
   sections.push('### Tickets');
 
   const lines: string[] = [...sections];
+  const unlimited = !Number.isFinite(maxChars) || maxChars <= 0;
   let currentLen = lines.join('\n').length;
 
   for (const t of ctx.tickets) {
@@ -824,14 +825,27 @@ export function formatMyTicketsContextForPrompt(
         .join('; ');
       blockLines.push(`  My actions: ${compactActions}`);
     }
-    if (t.myCommentCount && t.myCommentCount > 0) {
+    if (t.myComments && t.myComments.length > 0) {
+      blockLines.push(`  My comments (${t.myComments.length}):`);
+      for (const c of t.myComments) {
+        blockLines.push(`    - (${c.date.slice(0, 10)}) ${c.body}`);
+      }
+    } else if (t.myCommentCount && t.myCommentCount > 0) {
       blockLines.push(
         t.lastMyComment
           ? `  My comments (${t.myCommentCount}): ${t.lastMyComment}`
           : `  My comments: ${t.myCommentCount}`
       );
     }
-    if (t.myTimeSpentSeconds && t.myTimeSpentSeconds > 0) {
+    if (t.myWorklogs && t.myWorklogs.length > 0) {
+      const totalMin = Math.round((t.myTimeSpentSeconds ?? 0) / 60);
+      blockLines.push(`  My time logged (${totalMin} min):`);
+      for (const wl of t.myWorklogs) {
+        blockLines.push(
+          `    - (${wl.date.slice(0, 10)}) ${wl.minutes} min${wl.comment ? `: ${wl.comment}` : ''}`
+        );
+      }
+    } else if (t.myTimeSpentSeconds && t.myTimeSpentSeconds > 0) {
       blockLines.push(`  My time logged: ${Math.round(t.myTimeSpentSeconds / 60)} min`);
     }
     if (t.descriptionPreview) {
@@ -842,7 +856,7 @@ export function formatMyTicketsContextForPrompt(
     }
 
     const block = blockLines.join('\n');
-    if (currentLen + block.length + 2 > maxChars - 80) {
+    if (!unlimited && currentLen + block.length + 2 > maxChars - 80) {
       lines.push(`\n... [truncated at ${maxChars} chars]`);
       break;
     }

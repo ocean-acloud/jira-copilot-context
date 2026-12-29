@@ -129,7 +129,24 @@ export function useExtensionState() {
         includeProbing,
         timeframe,
         refreshContext: true,
-      })) as { ok?: boolean; error?: string };
+      })) as {
+        ok?: boolean;
+        error?: string;
+        downloadFile?: { filename: string; content: string };
+      };
+      if (res?.ok && res.downloadFile) {
+        const blob = new Blob([res.downloadFile.content], {
+          type: 'text/markdown;charset=utf-8',
+        });
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = res.downloadFile.filename;
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
       if (res && res.ok === false && res.error) {
         setLocalError(res.error);
       }

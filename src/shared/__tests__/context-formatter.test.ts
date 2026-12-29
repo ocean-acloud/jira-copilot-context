@@ -524,4 +524,50 @@ describe('markdownToProseMirrorHtml & buildInternalNotePrompt', () => {
     expect(reportPrompt).toContain('Total Cases Handled: 1');
     expect(reportPrompt).not.toContain('MSS-1');
   });
+
+  it('exports unlimited full comments, worklogs, and actions without truncation', () => {
+    const myCtx: MyTicketsContext = {
+      siteOrigin: 'https://acloud-asia.atlassian.net',
+      timeframe: 'all',
+      currentUser: { accountId: 'u1', displayName: 'Ocean Nguyen' },
+      totalCount: 1,
+      capturedAt: Date.now(),
+      tickets: [
+        {
+          key: 'MSS-999',
+          summary: 'Large ticket export test',
+          status: 'Resolved',
+          priority: 'High',
+          issueType: 'Incident',
+          project: 'MSS',
+          reporter: 'Bob',
+          created: '2026-11-01T00:00:00Z',
+          updated: '2026-12-20T00:00:00Z',
+          labels: [],
+          descriptionPreview: 'D'.repeat(1200),
+          myComments: [
+            { date: '2026-11-02T00:00:00Z', author: 'Ocean Nguyen', body: 'First reply with full details.' },
+            { date: '2026-11-05T00:00:00Z', author: 'Ocean Nguyen', body: 'Follow-up confirming fix.' },
+          ],
+          myWorklogs: [
+            { date: '2026-11-02T00:00:00Z', minutes: 45, comment: 'Investigated logs' },
+          ],
+          myTimeSpentSeconds: 2700,
+          myActions: Array.from({ length: 12 }, (_, idx) => ({
+            date: `2026-11-${String(idx + 1).padStart(2, '0')}T00:00:00Z`,
+            type: 'status' as const,
+            detail: `Status Step ${idx} -> Step ${idx + 1}`,
+          })),
+        },
+      ],
+    };
+
+    const output = formatMyTicketsContextForPrompt(myCtx, Number.POSITIVE_INFINITY);
+    expect(output).not.toContain('truncated');
+    expect(output).toContain('First reply with full details.');
+    expect(output).toContain('Follow-up confirming fix.');
+    expect(output).toContain('45 min: Investigated logs');
+    expect(output).toContain('Status Step 0 -> Step 1');
+    expect(output).toContain('Status Step 11 -> Step 12');
+  });
 });
