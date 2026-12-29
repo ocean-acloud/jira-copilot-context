@@ -1113,50 +1113,61 @@ async function fetchAndCompressReportImages(
     return { exportedImages, pathsByIssue, firstError };
   }
 
-  const CONCURRENCY = 6;
-  for (let i = 0; i < tasks.length; i += CONCURRENCY) {
-    if (signal.aborted) break;
-    const batch = tasks.slice(i, i + CONCURRENCY);
-    await Promise.all(
-      batch.map(async (task) => {
-        try {
-          const res = await fetch(task.url, {
-            credentials: 'include',
-            redirect: 'follow',
-            signal,
-          });
-          if (!res.ok) {
-            if (!firstError) firstError = `${task.issueKey}: HTTP ${res.status}`;
-            return;
-          }
+  const CONCURRENCY = 8;
+  let nextIndex = 0;
+  let lastProgressAt = 0;
+  const workerCount = Math.min(CONCURRENCY, tasks.length);
+
+  const runners = Array.from({ length: workerCount }, async () => {
+    while (nextIndex < tasks.length && !signal.aborted) {
+      const task = tasks[nextIndex++];
+      try {
+        const res = await fetch(task.url, {
+          credentials: 'include',
+          redirect: 'follow',
+          signal,
+        });
+        if (!res.ok) {
+          if (!firstError) firstError = `${task.issueKey}: HTTP ${res.status}`;
+        } else {
           const blob = await res.blob();
-          if (blob.size === 0) return;
-          const contentType = res.headers.get('content-type') || task.mimeType;
-          const compressed = await compressImageBlobInWorker(blob, contentType);
-          const finalPath = task.path.replace(/\.[^.]+$/, `.${compressed.ext}`);
-          exportedImages.push({
-            path: finalPath,
-            dataUrl: compressed.dataUrl,
-            size: compressed.size,
-          });
-          const list = pathsByIssue.get(task.issueKey) ?? [];
-          list.push(finalPath);
-          pathsByIssue.set(task.issueKey, list);
-        } catch (err) {
-          if (!firstError) {
-            firstError = `${task.issueKey}: ${err instanceof Error ? err.message : String(err)}`;
+          if (blob.size > 0) {
+            const contentType = res.headers.get('content-type') || task.mimeType;
+            const compressed = await compressImageBlobInWorker(blob, contentType);
+            const finalPath = task.path.replace(/\.[^.]+$/, `.${compressed.ext}`);
+            exportedImages.push({
+              path: finalPath,
+              dataUrl: compressed.dataUrl,
+              size: compressed.size,
+            });
+            const list = pathsByIssue.get(task.issueKey) ?? [];
+            list.push(finalPath);
+            pathsByIssue.set(task.issueKey, list);
           }
         }
-      })
-    );
-    completed += batch.length;
-    if (tasks.length > 6 && !signal.aborted) {
-      await updateLock({
-        phase: 'fetching_images',
-        statusMessage: `Compressing report images (${Math.min(completed, tasks.length)}/${tasks.length})...`,
-      });
+      } catch (err) {
+        if (!firstError) {
+          firstError = `${task.issueKey}: ${err instanceof Error ? err.message : String(err)}`;
+        }
+      } finally {
+        completed++;
+        const now = Date.now();
+        if (
+          tasks.length > 6 &&
+          !signal.aborted &&
+          (completed === tasks.length || now - lastProgressAt >= 400)
+        ) {
+          lastProgressAt = now;
+          await updateLock({
+            phase: 'fetching_images',
+            statusMessage: `Compressing report images (${completed}/${tasks.length})...`,
+          });
+        }
+      }
     }
-  }
+  });
+
+  await Promise.all(runners);
 
   for (const list of pathsByIssue.values()) {
     list.sort();

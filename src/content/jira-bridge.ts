@@ -385,7 +385,7 @@ interface RawChangelogHistory {
 
 interface RawSearchIssue {
   key?: string;
-  changelog?: { histories?: RawChangelogHistory[] };
+  changelog?: { histories?: RawChangelogHistory[]; total?: number };
   fields?: {
     summary?: string;
     status?: { name?: string; statusCategory?: { key?: string } };
@@ -402,6 +402,7 @@ interface RawSearchIssue {
     labels?: string[];
     description?: unknown;
     comment?: {
+      total?: number;
       comments?: Array<{
         author?: RawJiraUser;
         body?: unknown;
@@ -898,6 +899,26 @@ function buildMyTicketsJqlCandidates(timeframe: MyTicketsTimeframe): string[] {
 
 const MAX_MY_TICKETS_PAGES = 20;
 
+let cachedMyself: JiraUserInfo | null = null;
+let cachedSlaFieldIds: string[] | null = null;
+
+async function runWithConcurrency<T>(
+  items: T[],
+  limit: number,
+  worker: (item: T) => Promise<void>
+): Promise<void> {
+  if (items.length === 0) return;
+  let nextIndex = 0;
+  const workerCount = Math.min(Math.max(1, limit), items.length);
+  const runners = Array.from({ length: workerCount }, async () => {
+    while (nextIndex < items.length) {
+      const idx = nextIndex++;
+      await worker(items[idx]);
+    }
+  });
+  await Promise.all(runners);
+}
+
 async function collectMyTickets(
   maxTickets = 1000,
   timeframe: MyTicketsTimeframe = '30d'
@@ -905,34 +926,43 @@ async function collectMyTickets(
   const origin = window.location.origin;
 
   const [myselfData, allFieldsData] = await Promise.all([
-    fetchJsonSafe(`${origin}/rest/api/3/myself`),
-    fetchJsonSafe(`${origin}/rest/api/3/field`),
+    cachedMyself ? Promise.resolve(cachedMyself) : fetchJsonSafe(`${origin}/rest/api/3/myself`),
+    cachedSlaFieldIds ? Promise.resolve(null) : fetchJsonSafe(`${origin}/rest/api/3/field`),
   ]);
 
   let currentUser: JiraUserInfo | undefined;
-  if (myselfData && typeof myselfData === 'object') {
+  if (cachedMyself) {
+    currentUser = cachedMyself;
+  } else if (myselfData && typeof myselfData === 'object') {
     const m = myselfData as JiraUserInfo;
     currentUser = {
       accountId: m.accountId,
       displayName: m.displayName,
       emailAddress: m.emailAddress,
     };
+    cachedMyself = currentUser;
   }
 
-  // Discover JSM SLA custom field IDs automatically so we fetch SLAs in 1 search call
-  const slaFieldIds: string[] = [];
-  if (Array.isArray(allFieldsData)) {
-    for (const fld of allFieldsData) {
-      if (!fld || typeof fld !== 'object') continue;
-      const fObj = fld as { id?: string; schema?: { custom?: string } };
-      const custom = (fObj.schema?.custom ?? '').toLowerCase();
-      if (
-        typeof fObj.id === 'string' &&
-        (custom.includes('sd-sla-field') ||
-          (fObj.id.startsWith('customfield_') && custom.includes('sla')))
-      ) {
-        slaFieldIds.push(fObj.id);
+  // Discover JSM SLA custom field IDs once per page session so SLAs load in the search call
+  let slaFieldIds: string[];
+  if (cachedSlaFieldIds) {
+    slaFieldIds = cachedSlaFieldIds;
+  } else {
+    slaFieldIds = [];
+    if (Array.isArray(allFieldsData)) {
+      for (const fld of allFieldsData) {
+        if (!fld || typeof fld !== 'object') continue;
+        const fObj = fld as { id?: string; schema?: { custom?: string } };
+        const custom = (fObj.schema?.custom ?? '').toLowerCase();
+        if (
+          typeof fObj.id === 'string' &&
+          (custom.includes('sd-sla-field') ||
+            (fObj.id.startsWith('customfield_') && custom.includes('sla')))
+        ) {
+          slaFieldIds.push(fObj.id);
+        }
       }
+      cachedSlaFieldIds = slaFieldIds;
     }
   }
 
@@ -960,19 +990,19 @@ async function collectMyTickets(
     ...slaFieldIds,
   ];
 
-  let mappedResults: MappedIssueResult[] = [];
+  let rawIssues: RawSearchIssue[] = [];
   let totalCount = 0;
   let jqlUsed = '';
 
   for (const jql of jqlCandidates) {
-    mappedResults = [];
+    rawIssues = [];
     totalCount = 0;
     let usedModernEndpoint = true;
     let jqlRejected = false;
 
     // Try modern Jira Cloud /rest/api/3/search/jql endpoint with nextPageToken pagination
     let nextPageToken: string | undefined;
-    for (let page = 0; page < MAX_MY_TICKETS_PAGES && mappedResults.length < maxTickets; page++) {
+    for (let page = 0; page < MAX_MY_TICKETS_PAGES && rawIssues.length < maxTickets; page++) {
       let res: Response;
       try {
         res = await fetch(`${origin}/rest/api/3/search/jql`, {
@@ -986,7 +1016,7 @@ async function collectMyTickets(
             jql,
             fields,
             expand: 'changelog',
-            maxResults: Math.min(100, maxTickets - mappedResults.length),
+            maxResults: Math.min(100, maxTickets - rawIssues.length),
             ...(nextPageToken ? { nextPageToken } : {}),
           }),
         });
@@ -1014,11 +1044,8 @@ async function collectMyTickets(
         total?: number;
       };
       const issues = Array.isArray(data.issues) ? data.issues : [];
-      for (const issue of issues) {
-        const mapped = mapRawIssueToSummary(issue, currentUser, cutoffIso, slaFieldIds);
-        if (mapped) mappedResults.push(mapped);
-      }
-      totalCount = typeof data.total === 'number' ? data.total : mappedResults.length;
+      rawIssues.push(...issues);
+      totalCount = typeof data.total === 'number' ? data.total : rawIssues.length;
       nextPageToken = data.nextPageToken;
       if (data.isLast || !nextPageToken || issues.length === 0) {
         break;
@@ -1030,8 +1057,8 @@ async function collectMyTickets(
     // Fallback to legacy /rest/api/3/search with startAt pagination if modern endpoint unavailable
     if (!usedModernEndpoint) {
       let startAt = 0;
-      for (let page = 0; page < MAX_MY_TICKETS_PAGES && mappedResults.length < maxTickets; page++) {
-        const url = `${origin}/rest/api/3/search?jql=${encodeURIComponent(jql)}&startAt=${startAt}&maxResults=${Math.min(100, maxTickets - mappedResults.length)}&expand=changelog&fields=${encodeURIComponent(fields.join(','))}`;
+      for (let page = 0; page < MAX_MY_TICKETS_PAGES && rawIssues.length < maxTickets; page++) {
+        const url = `${origin}/rest/api/3/search?jql=${encodeURIComponent(jql)}&startAt=${startAt}&maxResults=${Math.min(100, maxTickets - rawIssues.length)}&expand=changelog&fields=${encodeURIComponent(fields.join(','))}`;
         const res = await fetch(url, {
           credentials: 'include',
           headers: { Accept: 'application/json' },
@@ -1048,11 +1075,8 @@ async function collectMyTickets(
           total?: number;
         };
         const issues = Array.isArray(data.issues) ? data.issues : [];
-        for (const issue of issues) {
-          const mapped = mapRawIssueToSummary(issue, currentUser, cutoffIso, slaFieldIds);
-          if (mapped) mappedResults.push(mapped);
-        }
-        totalCount = typeof data.total === 'number' ? data.total : mappedResults.length;
+        rawIssues.push(...issues);
+        totalCount = typeof data.total === 'number' ? data.total : rawIssues.length;
         startAt += issues.length;
         if (issues.length === 0 || startAt >= totalCount) {
           break;
@@ -1066,6 +1090,48 @@ async function collectMyTickets(
     }
   }
 
+  // On-demand pagination: only fetch extra pages for tickets whose inline comments (>20)
+  // or changelog (>100) were truncated by Jira's bulk search endpoint.
+  const toHydrate = rawIssues.filter((issue) => {
+    if (!issue.key) return false;
+    const cTotal = issue.fields?.comment?.total ?? 0;
+    const cCount = issue.fields?.comment?.comments?.length ?? 0;
+    const hTotal = issue.changelog?.total ?? 0;
+    const hCount = issue.changelog?.histories?.length ?? 0;
+    return cTotal > cCount || hTotal > hCount;
+  });
+
+  await runWithConcurrency(toHydrate, 8, async (issue) => {
+    const key = issue.key!;
+    const f = issue.fields ?? {};
+    const needsComments = (f.comment?.total ?? 0) > (f.comment?.comments?.length ?? 0);
+    const needsChangelog = (issue.changelog?.total ?? 0) > (issue.changelog?.histories?.length ?? 0);
+
+    const [fullComments, fullIssue] = await Promise.all([
+      needsComments ? fetchAllIssueComments(origin, key) : Promise.resolve(undefined),
+      needsChangelog ? fetchAllChangelog(origin, key, issue) : Promise.resolve(undefined),
+    ]);
+
+    if (fullComments && f.comment) {
+      f.comment.comments = fullComments.comments as NonNullable<
+        NonNullable<RawSearchIssue['fields']>['comment']
+      >['comments'];
+      f.comment.total = fullComments.total;
+    }
+    if (fullIssue && typeof fullIssue === 'object') {
+      const updated = fullIssue as { changelog?: RawSearchIssue['changelog'] };
+      if (updated.changelog) {
+        issue.changelog = updated.changelog;
+      }
+    }
+  });
+
+  const mappedResults: MappedIssueResult[] = [];
+  for (const issue of rawIssues) {
+    const mapped = mapRawIssueToSummary(issue, currentUser, cutoffIso, slaFieldIds);
+    if (mapped) mappedResults.push(mapped);
+  }
+
   // Strictly drop stale tickets that had zero activity from the user in the chosen timeframe
   const activeResults = cutoffIso
     ? mappedResults.filter((r) => r.hadActivityInPeriod)
@@ -1076,26 +1142,20 @@ async function collectMyTickets(
     (r) => !r.summary.slas || r.summary.slas.length === 0
   );
   if (ticketsMissingSla.length > 0 && slaFieldIds.length === 0) {
-    const SLA_CONCURRENCY = 6;
-    for (let i = 0; i < ticketsMissingSla.length; i += SLA_CONCURRENCY) {
-      const batch = ticketsMissingSla.slice(i, i + SLA_CONCURRENCY);
-      await Promise.all(
-        batch.map(async (item) => {
-          const data = (await fetchJsonSafe(
-            `${origin}/rest/servicedeskapi/request/${encodeURIComponent(item.summary.key)}/sla`
-          )) as { values?: unknown[] } | undefined;
-          if (!data || !Array.isArray(data.values)) return;
-          const parsedSlas: MyTicketSla[] = [];
-          for (const val of data.values) {
-            const parsed = parseSlaObject(val);
-            if (parsed) parsedSlas.push(parsed);
-          }
-          if (parsedSlas.length > 0) {
-            item.summary.slas = parsedSlas;
-          }
-        })
-      );
-    }
+    await runWithConcurrency(ticketsMissingSla, 8, async (item) => {
+      const data = (await fetchJsonSafe(
+        `${origin}/rest/servicedeskapi/request/${encodeURIComponent(item.summary.key)}/sla`
+      )) as { values?: unknown[] } | undefined;
+      if (!data || !Array.isArray(data.values)) return;
+      const parsedSlas: MyTicketSla[] = [];
+      for (const val of data.values) {
+        const parsed = parseSlaObject(val);
+        if (parsed) parsedSlas.push(parsed);
+      }
+      if (parsedSlas.length > 0) {
+        item.summary.slas = parsedSlas;
+      }
+    });
   }
 
   // Sort strictly newest-first (most recently updated, falling back to created date)
