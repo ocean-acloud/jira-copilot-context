@@ -712,6 +712,7 @@ export function parseStructuredEmailResponse(
 const TIMEFRAME_LABELS: Record<string, string> = {
   '7d': 'Last 7 days',
   '30d': 'Last 30 days',
+  '60d': 'Last 60 days',
   '90d': 'Last 90 days',
   all: 'All time',
 };

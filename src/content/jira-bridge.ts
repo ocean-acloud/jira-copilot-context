@@ -12,7 +12,6 @@ import {
 import type {
   BackgroundToJiraMessage,
   CapturedHttpEntry,
-  ExportedImageFile,
   JiraCollectContextResponse,
   JiraCollectMyTicketsResponse,
   JiraDomFallback,
@@ -21,6 +20,7 @@ import type {
   JiraUserInfo,
   MyTicketAction,
   MyTicketComment,
+  MyTicketImageTask,
   MyTicketSla,
   MyTicketSummary,
   MyTicketWorklog,
@@ -434,13 +434,11 @@ function isSameJiraUser(a?: RawJiraUser | null, b?: JiraUserInfo): boolean {
   return false;
 }
 
-const REPORT_IMAGE_MAX_DIM = 1280;
-const REPORT_IMAGE_QUALITY = 0.72;
-
 function computeTimeframeCutoffIso(timeframe: MyTicketsTimeframe): string | null {
   const daysMap: Record<MyTicketsTimeframe, number | null> = {
     '7d': 7,
     '30d': 30,
+    '60d': 60,
     '90d': 90,
     all: null,
   };
@@ -474,46 +472,6 @@ function sanitizeFilenameSegment(name: string): string {
     .replace(/-+/g, '-')
     .replace(/^-|-$/g, '');
   return (cleaned || 'image').slice(0, 40);
-}
-
-async function compressImageForReport(
-  blob: Blob,
-  mimeType: string
-): Promise<{ dataUrl: string; ext: string; size: number }> {
-  const rawDataUrl = await blobToDataUrl(blob);
-  const lowerMime = (mimeType || blob.type || 'image/jpeg').toLowerCase();
-
-  if (lowerMime.includes('svg')) {
-    return { dataUrl: rawDataUrl, ext: 'svg', size: blob.size };
-  }
-  if (lowerMime.includes('gif') && blob.size <= 512 * 1024) {
-    return { dataUrl: rawDataUrl, ext: 'gif', size: blob.size };
-  }
-
-  try {
-    const img = await loadImage(rawDataUrl);
-    const maxEdge = Math.max(img.width, img.height, 1);
-    const scale = Math.min(1, REPORT_IMAGE_MAX_DIM / maxEdge);
-    const w = Math.max(1, Math.round(img.width * scale));
-    const h = Math.max(1, Math.round(img.height * scale));
-    const canvas = document.createElement('canvas');
-    canvas.width = w;
-    canvas.height = h;
-    const ctx = canvas.getContext('2d');
-    if (ctx) {
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, w, h);
-      ctx.drawImage(img, 0, 0, w, h);
-      const dataUrl = canvas.toDataURL('image/jpeg', REPORT_IMAGE_QUALITY);
-      const size = Math.round((dataUrl.length * 3) / 4);
-      return { dataUrl, ext: 'jpg', size };
-    }
-  } catch {
-    // Fallback to raw dataUrl if canvas processing fails
-  }
-
-  const fallbackExt = lowerMime.split('/')[1]?.split(';')[0] || 'png';
-  return { dataUrl: rawDataUrl, ext: fallbackExt, size: blob.size };
 }
 
 interface RawSlaCycle {
@@ -614,7 +572,7 @@ function mapRawIssueToSummary(
     ? cleanReadableText(adfToPlainText(lastCommentObj.body))
     : '';
   const latestComment = lastCommentText
-    ? `${lastCommentObj?.author?.displayName ?? 'User'} (${(lastCommentObj?.created ?? '').slice(0, 10)}):\n${lastCommentText.slice(0, 700)}`
+    ? `${lastCommentObj?.author?.displayName ?? 'User'} (${(lastCommentObj?.created ?? '').slice(0, 10)}):\n${lastCommentText}`
     : undefined;
 
   // User's own comments — strictly filtered to the active timeframe
@@ -637,7 +595,7 @@ function mapRawIssueToSummary(
   }
   const lastMyCommentObj = myComments.length > 0 ? myComments[myComments.length - 1] : undefined;
   const lastMyComment = lastMyCommentObj
-    ? `(${lastMyCommentObj.date.slice(0, 10)}) ${lastMyCommentObj.body.slice(0, 260)}`
+    ? `(${lastMyCommentObj.date.slice(0, 10)}) ${lastMyCommentObj.body}`
     : undefined;
 
   // User's own worklogs — strictly filtered to the active timeframe
@@ -790,7 +748,7 @@ function mapRawIssueToSummary(
     resolvedAt: f.resolutiondate ?? undefined,
     dueDate: f.duedate ?? undefined,
     labels: Array.isArray(f.labels) ? f.labels.map(String) : [],
-    descriptionPreview: descText ? descText.slice(0, 1500) : undefined,
+    descriptionPreview: descText || undefined,
     latestComment,
     isAssignedToMe,
     escalatedTo,
@@ -918,6 +876,7 @@ function buildMyTicketsJqlCandidates(timeframe: MyTicketsTimeframe): string[] {
   const timeClauseMap: Record<MyTicketsTimeframe, string> = {
     '7d': 'updated >= -7d',
     '30d': 'updated >= -30d',
+    '60d': 'updated >= -60d',
     '90d': 'updated >= -90d',
     all: '',
   };
@@ -1139,14 +1098,15 @@ async function collectMyTickets(
     }
   }
 
-  // Fetch & compress all image attachments across kept tickets (concurrency limit: 6)
-  const imageTasks: Array<{
-    ticket: MyTicketSummary;
-    url: string;
-    path: string;
-    mimeType: string;
-  }> = [];
+  // Sort strictly newest-first (most recently updated, falling back to created date)
+  activeResults.sort((a, b) => {
+    const aMs = Date.parse(a.summary.updated || a.summary.created || '') || 0;
+    const bMs = Date.parse(b.summary.updated || b.summary.created || '') || 0;
+    return bMs - aMs;
+  });
 
+  // Collect image attachment download tasks for the CORS-exempt MV3 service worker
+  const imageTasks: MyTicketImageTask[] = [];
   for (const item of activeResults) {
     item.imageAttachments.forEach((att, idx) => {
       if (!att.content) return;
@@ -1159,7 +1119,7 @@ async function collectMyTickets(
           ? 'gif'
           : 'jpg';
       imageTasks.push({
-        ticket: item.summary,
+        issueKey: item.summary.key,
         url: att.content,
         path: `images/${item.summary.key}/${num}-${safeName}.${initialExt}`,
         mimeType,
@@ -1167,41 +1127,8 @@ async function collectMyTickets(
     });
   }
 
-  const exportedImages: ExportedImageFile[] = [];
-  const CONCURRENCY = 6;
-  for (let i = 0; i < imageTasks.length; i += CONCURRENCY) {
-    const batch = imageTasks.slice(i, i + CONCURRENCY);
-    await Promise.all(
-      batch.map(async (task) => {
-        try {
-          const res = await fetch(task.url, { credentials: 'include' });
-          if (!res.ok) return;
-          const blob = await res.blob();
-          const compressed = await compressImageForReport(blob, task.mimeType);
-          const finalPath = task.path.replace(/\.[^.]+$/, `.${compressed.ext}`);
-          exportedImages.push({
-            path: finalPath,
-            dataUrl: compressed.dataUrl,
-            size: compressed.size,
-          });
-          if (!task.ticket.imagePaths) task.ticket.imagePaths = [];
-          task.ticket.imagePaths.push(finalPath);
-        } catch {
-          // Skip unreachable attachment safely without failing the report export
-        }
-      })
-    );
-  }
-
-  // Sort imagePaths deterministically for clean Markdown output
-  const collected = activeResults.map((r) => {
-    if (r.summary.imagePaths) {
-      r.summary.imagePaths.sort();
-    }
-    return r.summary;
-  });
-
-  const stats = buildMyTicketsStats(collected, exportedImages.length);
+  const collected = activeResults.map((r) => r.summary);
+  const stats = buildMyTicketsStats(collected, 0);
   const myTickets: MyTicketsContext = {
     siteOrigin: origin,
     timeframe,
@@ -1214,7 +1141,7 @@ async function collectMyTickets(
     tickets: collected,
   };
 
-  return { ok: true, myTickets, exportedImages };
+  return { ok: true, myTickets, imageTasks };
 }
 
 async function collectTicketContext(lightweight = false): Promise<JiraCollectContextResponse> {

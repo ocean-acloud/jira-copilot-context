@@ -45,6 +45,7 @@ import type {
   CopilotPollResponse,
   CopilotStatus,
   CopilotSubmitResponse,
+  ExportedImageFile,
   ExtensionStateSnapshot,
   FeatureId,
   JiraCollectContextResponse,
@@ -56,6 +57,7 @@ import type {
   LogEntry,
   LogLevel,
   LogSource,
+  MyTicketImageTask,
   PanelToBackgroundMessage,
   ProcessPhase,
   StateUpdatedMessage,
@@ -1027,6 +1029,141 @@ async function askCopilotFromServiceWorker(
   };
 }
 
+const REPORT_IMAGE_MAX_DIM = 1280;
+const REPORT_IMAGE_QUALITY = 0.72;
+
+async function compressImageBlobInWorker(
+  blob: Blob,
+  mimeType: string
+): Promise<{ dataUrl: string; ext: string; size: number }> {
+  const lowerMime = (mimeType || blob.type || 'image/jpeg').toLowerCase();
+
+  // Preserve SVG and small GIFs directly without canvas re-encoding
+  if (lowerMime.includes('svg')) {
+    const buffer = await blob.arrayBuffer();
+    return {
+      dataUrl: `data:${lowerMime};base64,${arrayBufferToBase64(buffer)}`,
+      ext: 'svg',
+      size: buffer.byteLength,
+    };
+  }
+  if (lowerMime.includes('gif') && blob.size <= 512 * 1024) {
+    const buffer = await blob.arrayBuffer();
+    return {
+      dataUrl: `data:${lowerMime};base64,${arrayBufferToBase64(buffer)}`,
+      ext: 'gif',
+      size: buffer.byteLength,
+    };
+  }
+
+  try {
+    if (typeof createImageBitmap === 'function' && typeof OffscreenCanvas !== 'undefined') {
+      const bitmap = await createImageBitmap(blob);
+      const maxEdge = Math.max(bitmap.width, bitmap.height, 1);
+      const scale = Math.min(1, REPORT_IMAGE_MAX_DIM / maxEdge);
+      const w = Math.max(1, Math.round(bitmap.width * scale));
+      const h = Math.max(1, Math.round(bitmap.height * scale));
+      const canvas = new OffscreenCanvas(w, h);
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, w, h);
+        ctx.drawImage(bitmap, 0, 0, w, h);
+        bitmap.close();
+        const compressedBlob = await canvas.convertToBlob({
+          type: 'image/jpeg',
+          quality: REPORT_IMAGE_QUALITY,
+        });
+        const buffer = await compressedBlob.arrayBuffer();
+        return {
+          dataUrl: `data:image/jpeg;base64,${arrayBufferToBase64(buffer)}`,
+          ext: 'jpg',
+          size: buffer.byteLength,
+        };
+      }
+      bitmap.close();
+    }
+  } catch {
+    // Fallback to raw image bytes if OffscreenCanvas or decode fails
+  }
+
+  const rawBuffer = await blob.arrayBuffer();
+  const fallbackExt = lowerMime.split('/')[1]?.split(';')[0] || 'png';
+  return {
+    dataUrl: `data:${lowerMime};base64,${arrayBufferToBase64(rawBuffer)}`,
+    ext: fallbackExt,
+    size: rawBuffer.byteLength,
+  };
+}
+
+async function fetchAndCompressReportImages(
+  tasks: MyTicketImageTask[],
+  signal: AbortSignal
+): Promise<{
+  exportedImages: ExportedImageFile[];
+  pathsByIssue: Map<string, string[]>;
+  firstError: string | null;
+}> {
+  const exportedImages: ExportedImageFile[] = [];
+  const pathsByIssue = new Map<string, string[]>();
+  let firstError: string | null = null;
+  let completed = 0;
+
+  if (tasks.length === 0) {
+    return { exportedImages, pathsByIssue, firstError };
+  }
+
+  const CONCURRENCY = 6;
+  for (let i = 0; i < tasks.length; i += CONCURRENCY) {
+    if (signal.aborted) break;
+    const batch = tasks.slice(i, i + CONCURRENCY);
+    await Promise.all(
+      batch.map(async (task) => {
+        try {
+          const res = await fetch(task.url, {
+            credentials: 'include',
+            redirect: 'follow',
+            signal,
+          });
+          if (!res.ok) {
+            if (!firstError) firstError = `${task.issueKey}: HTTP ${res.status}`;
+            return;
+          }
+          const blob = await res.blob();
+          if (blob.size === 0) return;
+          const contentType = res.headers.get('content-type') || task.mimeType;
+          const compressed = await compressImageBlobInWorker(blob, contentType);
+          const finalPath = task.path.replace(/\.[^.]+$/, `.${compressed.ext}`);
+          exportedImages.push({
+            path: finalPath,
+            dataUrl: compressed.dataUrl,
+            size: compressed.size,
+          });
+          const list = pathsByIssue.get(task.issueKey) ?? [];
+          list.push(finalPath);
+          pathsByIssue.set(task.issueKey, list);
+        } catch (err) {
+          if (!firstError) {
+            firstError = `${task.issueKey}: ${err instanceof Error ? err.message : String(err)}`;
+          }
+        }
+      })
+    );
+    completed += batch.length;
+    if (tasks.length > 6 && !signal.aborted) {
+      await updateLock({
+        phase: 'fetching_images',
+        statusMessage: `Compressing report images (${Math.min(completed, tasks.length)}/${tasks.length})...`,
+      });
+    }
+  }
+
+  for (const list of pathsByIssue.values()) {
+    list.sort();
+  }
+  return { exportedImages, pathsByIssue, firstError };
+}
+
 async function handleRunPreset(
   message: Extract<PanelToBackgroundMessage, { type: 'RUN_PRESET' }>
 ): Promise<unknown> {
@@ -1159,7 +1296,27 @@ async function handleRunPreset(
       }
 
       const mt = myTicketsRes.myTickets;
-      const exportedImages = myTicketsRes.exportedImages ?? [];
+      const imageTasks = myTicketsRes.imageTasks ?? [];
+      if (imageTasks.length > 0) {
+        await updateLock({
+          phase: 'fetching_images',
+          statusMessage: `Compressing ${imageTasks.length} report image(s)...`,
+        });
+      }
+      const { exportedImages, pathsByIssue, firstError: firstImageError } =
+        await fetchAndCompressReportImages(imageTasks, lockRes.signal);
+
+      // Attach final image paths and count BEFORE generating the Markdown report
+      for (const ticket of mt.tickets) {
+        const paths = pathsByIssue.get(ticket.key);
+        if (paths && paths.length > 0) {
+          ticket.imagePaths = paths;
+        }
+      }
+      if (mt.stats) {
+        mt.stats.imagesCount = exportedImages.length;
+      }
+
       const fullMarkdown = buildPromptForMyTickets(
         mt,
         { ...settings, maxContextChars: Number.POSITIVE_INFINITY },
@@ -1197,7 +1354,7 @@ async function handleRunPreset(
                     `- **My Time Logged (in period):** ${s.myWorklogMinutes} min (${(s.myWorklogMinutes / 60).toFixed(1)}h)`,
                   ]
                 : []),
-              `- **Compressed Images Bundled:** ${s.imagesCount}`,
+              `- **Compressed Images Bundled:** ${s.imagesCount}${imageTasks.length > s.imagesCount ? ` (of ${imageTasks.length})` : ''}`,
               ...(s.slaSummary && Object.keys(s.slaSummary).length > 0
                 ? Object.entries(s.slaSummary)
                     .sort((a, b) => a[0].localeCompare(b[0]))
@@ -1231,7 +1388,9 @@ async function handleRunPreset(
         filename: outputFilename,
         timeframe: myTicketsTimeframe,
         ticketCount: mt.tickets.length,
+        imageTasksCount: imageTasks.length,
         imagesCount: exportedImages.length,
+        firstImageError,
         mdBytes: fullMarkdown.length,
         imageBytes: totalImageBytes,
         jqlUsed: mt.jqlUsed,

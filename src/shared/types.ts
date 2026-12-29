@@ -172,7 +172,7 @@ export interface ChatSessionState {
   copilotTabId: number | null;
 }
 
-export type MyTicketsTimeframe = '7d' | '30d' | '90d' | 'all';
+export type MyTicketsTimeframe = '7d' | '30d' | '60d' | '90d' | 'all';
 
 export interface MyTicketAction {
   date: string;
@@ -196,6 +196,13 @@ export interface ExportedImageFile {
   path: string;
   dataUrl: string;
   size: number;
+}
+
+export interface MyTicketImageTask {
+  issueKey: string;
+  path: string;
+  url: string;
+  mimeType: string;
 }
 
 export type SlaCycleStatus =
@@ -380,7 +387,7 @@ export interface JiraFillCustomerReplyResponse {
 export interface JiraCollectMyTicketsResponse {
   ok: true;
   myTickets: MyTicketsContext;
-  exportedImages?: ExportedImageFile[];
+  imageTasks?: MyTicketImageTask[];
 }
 
 export interface JiraCollectContextResponse {
