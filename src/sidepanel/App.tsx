@@ -34,6 +34,7 @@ export function App() {
     cancelJob,
     focusCopilotTab,
     startNewCopilotChat,
+    deleteCopilotChat,
     checkCopilotStatus,
     clearStatus,
     clearResults,
@@ -88,6 +89,7 @@ export function App() {
           onReloadCopilot={() => void checkCopilotStatus(true, true)}
           onFocusCopilot={() => void focusCopilotTab()}
           onNewChat={() => void startNewCopilotChat()}
+          onDeleteChat={() => void deleteCopilotChat()}
         />
 
         <LockStatusBar

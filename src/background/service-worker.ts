@@ -1486,6 +1486,65 @@ async function handleNewCopilotChat(): Promise<unknown> {
   }
 }
 
+async function handleDeleteCopilotChat(): Promise<unknown> {
+  const lockRes = await acquireLock(
+    'ask-question',
+    'opening_copilot',
+    'Deleting current Copilot chat...'
+  );
+  if (!lockRes.ok) return lockRes;
+
+  try {
+    let tab = await findCopilotOrLoginTab();
+    if (!tab || tab.id === undefined || !isCopilotUrl(tab.url)) {
+      await resetChatSession();
+      await releaseLock('idle', 'Ready');
+      return { ok: true, deleted: false };
+    }
+
+    if (tab.discarded || tab.status === 'unloaded') {
+      tab = await wakeOrReloadCopilotTab(tab, true, lockRes.signal, 15_000);
+    }
+    if (tab.id === undefined) {
+      await resetChatSession();
+      await releaseLock('idle', 'Ready');
+      return { ok: true, deleted: false };
+    }
+
+    const res = await sendMessageToTabReliable<{
+      ok: boolean;
+      deleted?: boolean;
+      reason?: string;
+      error?: string;
+    }>(tab.id, 'copilot-bridge.js', { type: 'COPILOT_DELETE_CHAT' }, lockRes.signal);
+
+    await ensureLogsLoaded();
+    addLog('copilot', res?.ok ? 'info' : 'error', 'COPILOT_DELETE_CHAT_RESULT', res);
+
+    if (res?.ok && res.deleted) {
+      await resetChatSession();
+      await releaseLock('completed', 'Deleted current Copilot chat.');
+      return { ok: true, deleted: true };
+    }
+
+    if (res?.ok) {
+      await releaseLock(
+        'completed',
+        res.reason || 'No active Copilot chat to delete.'
+      );
+      return { ok: true, deleted: false, reason: res.reason };
+    }
+
+    const errMsg = res?.error || 'Could not delete the Copilot chat.';
+    await releaseLock('error', 'Could not delete chat.', errMsg);
+    return { ok: false, error: errMsg };
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    await releaseLock('error', 'Could not delete chat.', msg);
+    return { ok: false, error: msg };
+  }
+}
+
 async function handleFocusCopilotTab(): Promise<unknown> {
   let tabId = currentLock.copilotTabId;
   if (tabId === null || tabId === undefined) {
@@ -1866,6 +1925,10 @@ chrome.runtime.onMessage.addListener(
 
       case 'NEW_COPILOT_CHAT':
         respondAsync(handleNewCopilotChat());
+        return true;
+
+      case 'DELETE_COPILOT_CHAT':
+        respondAsync(handleDeleteCopilotChat());
         return true;
 
       case 'GET_LOGS':

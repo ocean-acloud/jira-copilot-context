@@ -273,6 +273,7 @@ export type PanelToBackgroundMessage =
   | { type: 'CANCEL_JOB' }
   | { type: 'FOCUS_COPILOT_TAB' }
   | { type: 'NEW_COPILOT_CHAT' }
+  | { type: 'DELETE_COPILOT_CHAT' }
   | { type: 'CHECK_COPILOT_STATUS'; openIfClosed?: boolean; reloadTab?: boolean }
   | { type: 'CLEAR_STATUS' }
   | { type: 'CLEAR_RESULTS' }
@@ -331,6 +332,7 @@ export interface JiraCollectContextResponse {
 export type BackgroundToCopilotMessage =
   | { type: 'COPILOT_PING' }
   | { type: 'COPILOT_NEW_CHAT' }
+  | { type: 'COPILOT_DELETE_CHAT' }
   | {
       type: 'COPILOT_SUBMIT';
       jobId: string;

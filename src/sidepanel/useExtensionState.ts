@@ -155,6 +155,16 @@ export function useExtensionState() {
     }
   }, []);
 
+  const deleteCopilotChat = useCallback(async () => {
+    setLocalError(null);
+    const res = (await chrome.runtime.sendMessage({
+      type: 'DELETE_COPILOT_CHAT',
+    })) as { ok?: boolean; error?: string };
+    if (res && res.ok === false && res.error) {
+      setLocalError(res.error);
+    }
+  }, []);
+
   const checkCopilotStatus = useCallback(
     async (openIfClosed = false, reloadTab = false) => {
       setCopilotStatus((prev) => ({
@@ -234,6 +244,7 @@ export function useExtensionState() {
     cancelJob,
     focusCopilotTab,
     startNewCopilotChat,
+    deleteCopilotChat,
     checkCopilotStatus,
     clearStatus,
     clearResults,

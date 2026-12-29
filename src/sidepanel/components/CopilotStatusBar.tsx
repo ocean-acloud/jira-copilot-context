@@ -1,4 +1,4 @@
-import { Plus, RefreshCw } from 'lucide-react';
+import { Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { Spinner } from './Spinner';
 import type { CopilotStatus } from '../../shared/types';
 
@@ -11,6 +11,7 @@ interface CopilotStatusBarProps {
   onReloadCopilot: () => void;
   onFocusCopilot: () => void;
   onNewChat: () => void;
+  onDeleteChat: () => void;
 }
 
 export function CopilotStatusBar({
@@ -22,6 +23,7 @@ export function CopilotStatusBar({
   onReloadCopilot,
   onFocusCopilot,
   onNewChat,
+  onDeleteChat,
 }: CopilotStatusBarProps) {
   const isBusyChecking = status.state === 'checking';
 
@@ -80,16 +82,28 @@ export function CopilotStatusBar({
 
       <div className="flex shrink-0 items-center gap-1">
         {status.state === 'connected' && (
-          <button
-            type="button"
-            disabled={isLocked}
-            onClick={onNewChat}
-            title="Start a fresh Copilot chat"
-            className="inline-flex items-center gap-0.5 rounded border border-emerald-300 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800 transition hover:bg-emerald-100/60 disabled:opacity-50 dark:border-emerald-700 dark:bg-slate-900 dark:text-emerald-300 dark:hover:bg-emerald-950"
-          >
-            <Plus className="h-2.5 w-2.5" />
-            New chat
-          </button>
+          <>
+            <button
+              type="button"
+              disabled={isLocked}
+              onClick={onNewChat}
+              title="Start a fresh Copilot chat"
+              className="inline-flex items-center gap-0.5 rounded border border-emerald-300 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800 transition hover:bg-emerald-100/60 disabled:opacity-50 dark:border-emerald-700 dark:bg-slate-900 dark:text-emerald-300 dark:hover:bg-emerald-950"
+            >
+              <Plus className="h-2.5 w-2.5" />
+              New chat
+            </button>
+            <button
+              type="button"
+              disabled={isLocked}
+              onClick={onDeleteChat}
+              aria-label="Delete current Copilot chat"
+              title="Delete current Copilot chat"
+              className="inline-flex h-5 w-5 items-center justify-center rounded border border-emerald-300 bg-white text-slate-600 transition hover:border-rose-300 hover:bg-rose-50 hover:text-rose-700 disabled:opacity-50 dark:border-emerald-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-rose-800 dark:hover:bg-rose-950/60 dark:hover:text-rose-300"
+            >
+              <Trash2 className="h-2.5 w-2.5" />
+            </button>
+          </>
         )}
 
         {status.state === 'not_open' && (

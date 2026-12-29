@@ -740,6 +740,106 @@ async function startNewChat(signal?: AbortSignal): Promise<boolean> {
   return true;
 }
 
+const DELETE_CHAT_MENU_SELECTORS = [
+  'button[aria-label="More actions" i]',
+  'button[title="More actions" i]',
+  'button[data-testid*="more-actions" i]',
+  'button[aria-label*="Chat options" i]',
+  'button[aria-label*="Conversation options" i]',
+];
+
+function findHeaderMoreActionsButton(): HTMLElement | null {
+  const candidates = querySelectorAllDeep(DELETE_CHAT_MENU_SELECTORS).filter(
+    (el): el is HTMLElement => el instanceof HTMLElement && isElementVisible(el)
+  );
+  if (candidates.length === 0) return null;
+
+  // Prefer the header menu button (top of viewport) over message-level overflow buttons
+  const headerCandidates = candidates.filter((el) => el.getBoundingClientRect().top < 140);
+  if (headerCandidates.length > 0) {
+    headerCandidates.sort(
+      (a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right
+    );
+    return headerCandidates[0];
+  }
+  return candidates[0];
+}
+
+function getButtonMatchText(el: Element): string {
+  const aria = (el.getAttribute('aria-label') || '').trim();
+  const text = ((el as HTMLElement).innerText || el.textContent || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return aria || text;
+}
+
+async function deleteCurrentChat(
+  signal?: AbortSignal
+): Promise<{ deleted: boolean; reason?: string }> {
+  const menuBtn = findHeaderMoreActionsButton();
+  if (!menuBtn) {
+    return {
+      deleted: false,
+      reason: 'Could not find the Copilot chat actions menu.',
+    };
+  }
+
+  menuBtn.click();
+  await sleep(350, signal);
+
+  const menuItems = querySelectorAllDeep([
+    '[role="menuitem"]',
+    '[role="option"]',
+    'button',
+  ]);
+  const deleteItem = menuItems.find((el): el is HTMLElement => {
+    if (!(el instanceof HTMLElement) || !isElementVisible(el)) return false;
+    const text = getButtonMatchText(el);
+    return /^delete(?:\s+(?:chat|conversation|thread))?$/i.test(text);
+  });
+
+  if (!deleteItem) {
+    document.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 'Escape',
+        code: 'Escape',
+        keyCode: 27,
+        which: 27,
+        bubbles: true,
+        cancelable: true,
+      })
+    );
+    return {
+      deleted: false,
+      reason: 'No active Copilot chat to delete (already on a new chat).',
+    };
+  }
+
+  deleteItem.click();
+
+  // Wait briefly for confirmation dialog and click confirm if presented
+  const confirmDeadline = Date.now() + 1500;
+  while (Date.now() < confirmDeadline) {
+    await sleep(150, signal);
+    const dialogButtons = querySelectorAllDeep([
+      '[role="dialog"] button',
+      '[role="alertdialog"] button',
+    ]);
+    const confirmBtn = dialogButtons.find((el): el is HTMLElement => {
+      if (!(el instanceof HTMLElement) || !isElementVisible(el)) return false;
+      const text = getButtonMatchText(el);
+      return /^(?:delete|confirm|yes(?:,\s*delete)?)$/i.test(text);
+    });
+    if (confirmBtn) {
+      confirmBtn.click();
+      break;
+    }
+  }
+
+  await sleep(650, signal);
+  return { deleted: true };
+}
+
 const FEEDBACK_ACTION_SELECTORS = [
   'button[data-testid="CopyButtonTestId"]',
   'button[aria-label="Copy Response" i]',
@@ -1004,6 +1104,18 @@ function install(): void {
       if (message.type === 'COPILOT_NEW_CHAT') {
         startNewChat()
           .then((started) => sendResponse({ ok: true, started }))
+          .catch((err: unknown) =>
+            sendResponse({
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            })
+          );
+        return true;
+      }
+
+      if (message.type === 'COPILOT_DELETE_CHAT') {
+        deleteCurrentChat()
+          .then((res) => sendResponse({ ok: true, ...res }))
           .catch((err: unknown) =>
             sendResponse({
               ok: false,
