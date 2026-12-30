@@ -1,5 +1,10 @@
 import { formatTicketContextForPrompt } from './context-formatter';
-import type { EmailTemplateId, ExtensionSettings, JiraTicketContext } from './types';
+import type {
+  EmailTemplateId,
+  ExtensionSettings,
+  JiraTicketContext,
+  RoutingTeam,
+} from './types';
 
 export interface EmailTemplateDynamicField {
   key: string;
@@ -83,7 +88,7 @@ export const EMAIL_TEMPLATES: EmailTemplateDefinition[] = [
     id: 'one-it-routing-nssg-itops',
     name: 'One IT - Route to NSSG / IT Ops',
     description:
-      'AI-drafted One IT Helpdesk acknowledgement confirming receipt and request context while routing to the NSSG / IT Ops team.',
+      'AI-drafted One IT Helpdesk acknowledgement confirming receipt and request context while routing to the NSSG Apps or IT Ops team.',
     requiresCopilot: true,
     hasCustomerMention: true,
     greetingPrefix: 'Hello ',
@@ -244,6 +249,7 @@ function cleanVal(val: string | undefined, fallback: string): string {
 export interface EmailTemplateRenderOptions {
   includeProbing?: boolean;
   attachedContextFilename?: string;
+  routingTeam?: RoutingTeam;
 }
 
 export function getActiveDynamicFields(
@@ -435,6 +441,9 @@ export function renderEmailTemplate(
     }
 
     case 'one-it-routing-nssg-itops': {
+      const isItOps = options?.routingTeam === 'it-ops';
+      const emailTeamLabel = isItOps ? 'IT Ops team' : 'NSSG Apps team';
+      const teamsGreeting = isItOps ? 'Hi IT Ops Team,' : 'Hi NSSG Apps Team,';
       const requestSummary = cleanVal(
         dynamicValues?.requestSummary,
         `We have received your request regarding "${summary}".`
@@ -444,7 +453,7 @@ export function renderEmailTemplate(
         'Thank you for contacting **One IT Helpdesk**.',
         'We acknowledge receipt of your request regarding:',
         requestSummary,
-        'Our team has reviewed the initial details and is routing your ticket to the **NSSG / IT Ops team** for further review and assistance.',
+        `Our team has reviewed the initial details and is routing your ticket to the **${emailTeamLabel}** for further review and assistance.`,
         'We will keep you updated as soon as there is progress. In the meantime, please feel free to reply to this email if you have any additional details to share.',
         'Thank you for your patience and understanding.',
       ].join('\n\n');
@@ -453,7 +462,7 @@ export function renderEmailTemplate(
         '<p>Thank you for contacting <strong>One IT Helpdesk</strong>.</p>',
         '<p>We acknowledge receipt of your request regarding:</p>',
         formatTextBlockToHtml(requestSummary),
-        '<p>Our team has reviewed the initial details and is routing your ticket to the <strong>NSSG / IT Ops team</strong> for further review and assistance.</p>',
+        `<p>Our team has reviewed the initial details and is routing your ticket to the <strong>${emailTeamLabel}</strong> for further review and assistance.</p>`,
         '<p>We will keep you updated as soon as there is progress. In the meantime, please feel free to reply to this email if you have any additional details to share.</p>',
         '<p>Thank you for your patience and understanding.</p>',
       ].join('');
@@ -462,13 +471,13 @@ export function renderEmailTemplate(
         'Thank you for contacting One IT Helpdesk.',
         'We acknowledge receipt of your request regarding:',
         requestSummary,
-        'Our team has reviewed the initial details and is routing your ticket to the NSSG / IT Ops team for further review and assistance.',
+        `Our team has reviewed the initial details and is routing your ticket to the ${emailTeamLabel} for further review and assistance.`,
         'We will keep you updated as soon as there is progress. In the meantime, please feel free to reply to this email if you have any additional details to share.',
         'Thank you for your patience and understanding.',
       ].join('\n\n');
 
       const teamsLines = [
-        'Hi NSSG / IT Ops Team,',
+        teamsGreeting,
         '',
         vars.issueKey
           ? `I have routed ticket ${vars.issueKey} to your queue for further review and assistance.`

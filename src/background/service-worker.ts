@@ -1722,7 +1722,7 @@ async function handleRunPreset(
           ticketUrl: ticketUrlForLink,
         },
         dynamicValues,
-        { includeProbing: message.includeProbing }
+        { includeProbing: message.includeProbing, routingTeam: message.routingTeam }
       );
 
       responseText = rendered.markdown;

@@ -16,6 +16,7 @@ import type {
   LockState,
   MyTicketsTimeframe,
   PresetId,
+  RoutingTeam,
   StateUpdatedMessage,
 } from '../shared/types';
 
@@ -124,7 +125,8 @@ export function useExtensionState() {
       customQuestion?: string,
       templateId?: EmailTemplateId,
       includeProbing?: boolean,
-      timeframe?: MyTicketsTimeframe
+      timeframe?: MyTicketsTimeframe,
+      routingTeam?: RoutingTeam
     ) => {
       setLocalError(null);
       const res = (await chrome.runtime.sendMessage({
@@ -134,6 +136,7 @@ export function useExtensionState() {
         templateId,
         includeProbing,
         timeframe,
+        routingTeam,
         refreshContext: true,
       })) as {
         ok?: boolean;

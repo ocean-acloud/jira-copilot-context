@@ -106,8 +106,8 @@ export function App() {
           isJiraTab={isJiraTab}
           isCopilotConnected={isCopilotConnected}
           lastResult={lastResult}
-          onRunPreset={(presetId, customQuestion, templateId, includeProbing, timeframe) =>
-            void runPreset(presetId, customQuestion, templateId, includeProbing, timeframe)
+          onRunPreset={(presetId, customQuestion, templateId, includeProbing, timeframe, routingTeam) =>
+            void runPreset(presetId, customQuestion, templateId, includeProbing, timeframe, routingTeam)
           }
         />
 

@@ -36,6 +36,8 @@ export type EmailTemplateId =
   | 'cx-confirmed-closure'
   | 'wrong-ticket-reopen';
 
+export type RoutingTeam = 'nssg-apps' | 'it-ops';
+
 export interface JiraUserInfo {
   accountId?: string;
   displayName?: string;
@@ -338,6 +340,7 @@ export type PanelToBackgroundMessage =
       templateId?: EmailTemplateId;
       includeProbing?: boolean;
       timeframe?: MyTicketsTimeframe;
+      routingTeam?: RoutingTeam;
       refreshContext?: boolean;
     }
   | { type: 'CANCEL_JOB' }

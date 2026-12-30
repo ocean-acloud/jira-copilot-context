@@ -20,6 +20,7 @@ import type {
   JobResult,
   MyTicketsTimeframe,
   PresetId,
+  RoutingTeam,
 } from '../../shared/types';
 
 const TIMEFRAME_OPTIONS: Array<{ value: MyTicketsTimeframe; label: string }> = [
@@ -41,7 +42,8 @@ interface ActionPanelProps {
     customQuestion?: string,
     templateId?: EmailTemplateId,
     includeProbing?: boolean,
-    timeframe?: MyTicketsTimeframe
+    timeframe?: MyTicketsTimeframe,
+    routingTeam?: RoutingTeam
   ) => void;
 }
 
@@ -57,6 +59,7 @@ export function ActionPanel({
   const [selectedTemplateId, setSelectedTemplateId] =
     useState<EmailTemplateId>('first-response');
   const [includeProbing, setIncludeProbing] = useState(false);
+  const [routingTeam, setRoutingTeam] = useState<RoutingTeam>('nssg-apps');
   const [internalNotes, setInternalNotes] = useState('');
   const [question, setQuestion] = useState('');
   const [myTicketsQuestion, setMyTicketsQuestion] = useState('');
@@ -89,7 +92,9 @@ export function ActionPanel({
       'fill-template-email',
       undefined,
       selectedTemplateId,
-      selectedTemplateId === 'first-response' ? includeProbing : undefined
+      selectedTemplateId === 'first-response' ? includeProbing : undefined,
+      undefined,
+      selectedTemplateId === 'one-it-routing-nssg-itops' ? routingTeam : undefined
     );
   };
 
@@ -235,6 +240,45 @@ export function ActionPanel({
                 >
                   <Switch.Thumb className="block h-3 w-3 translate-x-0.5 rounded-full bg-white shadow transition-transform data-[state=checked]:translate-x-4" />
                 </Switch.Root>
+              </div>
+            )}
+
+            {selectedTemplateId === 'one-it-routing-nssg-itops' && (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 dark:border-slate-700/80 dark:bg-slate-800/60">
+                <span className="text-[11px] font-medium text-slate-700 dark:text-slate-200">
+                  Route to
+                </span>
+                <div
+                  role="radiogroup"
+                  aria-label="Route to team"
+                  className="inline-flex rounded-md border border-slate-200 bg-white p-0.5 dark:border-slate-700 dark:bg-slate-900"
+                >
+                  {(
+                    [
+                      { value: 'nssg-apps', label: 'NSSG Apps' },
+                      { value: 'it-ops', label: 'IT Ops' },
+                    ] as const
+                  ).map((opt) => {
+                    const active = routingTeam === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        disabled={isLocked}
+                        onClick={() => setRoutingTeam(opt.value)}
+                        className={`rounded px-2 py-0.5 text-[11px] font-medium transition disabled:opacity-50 ${
+                          active
+                            ? 'bg-blue-600 text-white shadow-xs dark:bg-blue-500'
+                            : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             )}
 

@@ -156,18 +156,40 @@ describe('EMAIL_TEMPLATES', () => {
     expect(oneItRouting.markdown).toContain('@Alice Tan');
     expect(oneItRouting.markdown).toContain('**One IT Helpdesk**');
     expect(oneItRouting.markdown).toContain('firewall access to the staging server');
-    expect(oneItRouting.markdown).toContain('**NSSG / IT Ops team**');
+    expect(oneItRouting.markdown).toContain('**NSSG Apps team**');
     expect(oneItRouting.html).toContain('firewall access to the staging server');
-    expect(oneItRouting.html).toContain('<strong>NSSG / IT Ops team</strong>');
+    expect(oneItRouting.html).toContain('<strong>NSSG Apps team</strong>');
     expect(oneItRouting.markdown.toLowerCase()).not.toContain('best regards');
-    expect(oneItRouting.teamsAnnouncement).toContain('Hi NSSG / IT Ops Team,');
+    expect(oneItRouting.teamsAnnouncement).toContain('Hi NSSG Apps Team,');
     expect(oneItRouting.teamsAnnouncement).toContain('OIT-1822');
     expect(oneItRouting.teamsAnnouncement).toContain('firewall access to the staging server');
     expect(oneItRouting.teamsAnnouncement).toContain(
       'https://acloud-asia.atlassian.net/browse/OIT-1822'
     );
-    expect(oneItRouting.html).not.toContain('NSSG / IT Ops Team,');
+    expect(oneItRouting.html).not.toContain('Hi NSSG Apps Team,');
     expect(oneItRouting.html).not.toContain('routed ticket OIT-1822');
+
+    const oneItRoutingItOps = renderEmailTemplate(
+      'one-it-routing-nssg-itops',
+      {
+        ...SAMPLE_VARS,
+        issueKey: 'OIT-1822',
+        ticketUrl: 'https://acloud-asia.atlassian.net/browse/OIT-1822',
+      },
+      {
+        requestSummary: 'You requested firewall access to the staging server.',
+      },
+      { routingTeam: 'it-ops' }
+    );
+    expect(oneItRoutingItOps.markdown).toContain('**IT Ops team**');
+    expect(oneItRoutingItOps.html).toContain('<strong>IT Ops team</strong>');
+    expect(oneItRoutingItOps.teamsAnnouncement).toContain('Hi IT Ops Team,');
+    expect(oneItRoutingItOps.teamsAnnouncement).toContain('OIT-1822');
+    expect(oneItRoutingItOps.teamsAnnouncement).toContain('firewall access to the staging server');
+    expect(oneItRoutingItOps.teamsAnnouncement).toContain(
+      'https://acloud-asia.atlassian.net/browse/OIT-1822'
+    );
+    expect(oneItRoutingItOps.html).not.toContain('Hi IT Ops Team,');
 
     const statusUpdate = renderEmailTemplate('status-follow-up', SAMPLE_VARS, {
       currentStatus: 'We reproduced the VPN timeout and escalated to the firewall team.',
