@@ -53,13 +53,13 @@ const STOP_BUTTON_SELECTORS = [
 
 const ASSISTANT_MESSAGE_SELECTORS = [
   '[data-testid*="copilot-message" i]',
+  '.fai-CopilotMessage',
   '[data-testid*="bot-message" i]',
   '[data-testid*="markdown" i]',
   '[data-testid*="response" i]',
   '[data-author="bot"]',
   '[data-message-author-role="assistant"]',
   '[aria-label*="Copilot" i][role="article"]',
-  '.fai-CopilotMessage',
   'cib-message[source="bot"]',
   '.ac-container',
   '[role="article"]',
@@ -1133,8 +1133,12 @@ async function deleteCurrentChat(signal?: AbortSignal): Promise<{
 const FEEDBACK_ACTION_SELECTORS = [
   'button[data-testid="CopyButtonTestId"]',
   'button[aria-label="Copy Response" i]',
+  'button[aria-label="Copy message" i]',
   'button[aria-label="I like something" i]',
   'button[aria-label="I don\'t like something" i]',
+  'button[aria-label="Like" i]',
+  'button[aria-label="Dislike" i]',
+  'button[aria-label="Read aloud" i]',
   'button[aria-label*="Good response" i]',
   'button[aria-label*="Bad response" i]',
   'button[aria-label*="Thumbs up" i]',
@@ -1177,11 +1181,17 @@ function hasVisibleFeedbackInContainer(root: Element | null): boolean {
 
 function latestTurnHasCompletionBar(latestNode: Element | null): boolean {
   if (!latestNode) return false;
-  const turnRoot =
-    latestNode.closest('[role="article"]') ?? latestNode.parentElement ?? latestNode;
+  const article = latestNode.closest('[role="article"]');
+  if (article) {
+    return (
+      hasVisibleFeedbackInContainer(article) ||
+      hasVisibleFeedbackInContainer(article.nextElementSibling)
+    );
+  }
   return (
-    hasVisibleFeedbackInContainer(turnRoot) ||
-    hasVisibleFeedbackInContainer(turnRoot.nextElementSibling)
+    hasVisibleFeedbackInContainer(latestNode) ||
+    hasVisibleFeedbackInContainer(latestNode.parentElement) ||
+    hasVisibleFeedbackInContainer(latestNode.parentElement?.nextElementSibling ?? null)
   );
 }
 
