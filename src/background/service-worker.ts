@@ -1546,6 +1546,7 @@ async function handleRunPreset(
         {
           includeProbing: message.includeProbing,
           attachedContextFilename: contextFile?.filename,
+          customPrompt: message.customQuestion,
         }
       );
     } else if (isFollowUp) {
@@ -1626,7 +1627,11 @@ async function handleRunPreset(
         images,
         contextFile,
         rotateChat,
-        Boolean(isEmailTemplate && selectedTemplate?.requiresCopilot),
+        Boolean(
+          isEmailTemplate &&
+            selectedTemplate?.requiresCopilot &&
+            selectedTemplate.dynamicFields.length > 0
+        ),
         lockRes.signal
       );
     } finally {
@@ -1682,11 +1687,15 @@ async function handleRunPreset(
     let emailStatusNote: string | null = null;
 
     if (isEmailTemplate && selectedTemplate && emailContext) {
-      const expectedKeys = getActiveDynamicFields(selectedTemplate.id, {
-        includeProbing: message.includeProbing,
-      }).map((f) => f.key);
-      const dynamicValues =
-        parseStructuredEmailResponse(responseText, expectedKeys) ?? {};
+      const isCustomEmail = selectedTemplate.id === 'custom-email';
+      const expectedKeys = isCustomEmail
+        ? ['body']
+        : getActiveDynamicFields(selectedTemplate.id, {
+            includeProbing: message.includeProbing,
+          }).map((f) => f.key);
+      const dynamicValues = isCustomEmail
+        ? { body: responseText }
+        : (parseStructuredEmailResponse(responseText, expectedKeys) ?? {});
 
       addLog('sw', 'info', 'EMAIL_TEMPLATE_PARSED', {
         templateId: selectedTemplate.id,

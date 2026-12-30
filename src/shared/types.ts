@@ -34,7 +34,8 @@ export type EmailTemplateId =
   | 'second-follow-up'
   | 'third-follow-up'
   | 'cx-confirmed-closure'
-  | 'wrong-ticket-reopen';
+  | 'wrong-ticket-reopen'
+  | 'custom-email';
 
 export type RoutingTeam = 'nssg-apps' | 'it-ops';
 

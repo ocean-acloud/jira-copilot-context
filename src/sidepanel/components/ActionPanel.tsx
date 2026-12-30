@@ -60,6 +60,7 @@ export function ActionPanel({
     useState<EmailTemplateId>('first-response');
   const [includeProbing, setIncludeProbing] = useState(false);
   const [routingTeam, setRoutingTeam] = useState<RoutingTeam>('nssg-apps');
+  const [customEmailPrompt, setCustomEmailPrompt] = useState('');
   const [internalNotes, setInternalNotes] = useState('');
   const [question, setQuestion] = useState('');
   const [myTicketsQuestion, setMyTicketsQuestion] = useState('');
@@ -73,6 +74,8 @@ export function ActionPanel({
       setQuestion('');
     } else if (lastResult.feature === 'internal-note') {
       setInternalNotes('');
+    } else if (lastResult.feature === 'fill-template-email') {
+      setCustomEmailPrompt('');
     } else if (lastResult.feature === 'my-tickets') {
       setMyTicketsQuestion('');
     }
@@ -82,7 +85,8 @@ export function ActionPanel({
   const emailBlocked =
     isLocked ||
     !hasIssueKey ||
-    (selectedTemplate.requiresCopilot && !isCopilotConnected);
+    (selectedTemplate.requiresCopilot && !isCopilotConnected) ||
+    (selectedTemplateId === 'custom-email' && !customEmailPrompt.trim());
   const ticketBlocked = isLocked || !hasIssueKey || !isCopilotConnected;
   const myTicketsBlocked = isLocked || !isJiraTab;
 
@@ -90,7 +94,7 @@ export function ActionPanel({
     if (emailBlocked) return;
     onRunPreset(
       'fill-template-email',
-      undefined,
+      selectedTemplateId === 'custom-email' ? customEmailPrompt.trim() : undefined,
       selectedTemplateId,
       selectedTemplateId === 'first-response' ? includeProbing : undefined,
       undefined,
@@ -280,6 +284,23 @@ export function ActionPanel({
                   })}
                 </div>
               </div>
+            )}
+
+            {selectedTemplateId === 'custom-email' && (
+              <textarea
+                rows={3}
+                value={customEmailPrompt}
+                disabled={isLocked || !hasIssueKey || !isCopilotConnected}
+                onChange={(e) => setCustomEmailPrompt(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    handleSubmitEmail();
+                  }
+                }}
+                placeholder="Describe what you want Copilot to write in this email... (Enter to send, Shift+Enter for new line)"
+                className="w-full resize-y rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 disabled:bg-slate-100 disabled:text-slate-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:disabled:bg-slate-800/60 dark:disabled:text-slate-500"
+              />
             )}
 
             <button

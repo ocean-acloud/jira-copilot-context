@@ -1,4 +1,7 @@
-import { formatTicketContextForPrompt } from './context-formatter';
+import {
+  formatTicketContextForPrompt,
+  markdownToProseMirrorHtml,
+} from './context-formatter';
 import type {
   EmailTemplateId,
   ExtensionSettings,
@@ -194,6 +197,16 @@ export const EMAIL_TEMPLATES: EmailTemplateDefinition[] = [
     greetingPrefix: 'Hi ',
     dynamicFields: [],
   },
+  {
+    id: 'custom-email',
+    name: 'Custom Email',
+    description:
+      'Type your own prompt — Copilot drafts a formatted customer email and prefills Jira with the customer tagged.',
+    requiresCopilot: true,
+    hasCustomerMention: true,
+    greetingPrefix: 'Hi ',
+    dynamicFields: [],
+  },
 ];
 
 export function getEmailTemplate(id?: EmailTemplateId): EmailTemplateDefinition {
@@ -250,6 +263,21 @@ export interface EmailTemplateRenderOptions {
   includeProbing?: boolean;
   attachedContextFilename?: string;
   routingTeam?: RoutingTeam;
+  customPrompt?: string;
+}
+
+function stripAccidentalGreetingAndSignOff(markdown: string): string {
+  let text = markdown.replace(/\r\n/g, '\n').trim();
+  const outerFenceMatch = text.match(/^```(?:markdown|md)?\s*\n([\s\S]*?)\n```$/i);
+  if (outerFenceMatch) {
+    text = outerFenceMatch[1].trim();
+  }
+  text = text.replace(/^(?:hi|hello|dear)\b[^\n]{0,80},\s*\n+/i, '');
+  text = text.replace(
+    /\n+(?:best\s+regards|kind\s+regards|warm\s+regards|regards|sincerely|cheers),?(?:\s*\n[^\n]{0,80}){0,2}\s*$/i,
+    ''
+  );
+  return text.trim();
 }
 
 export function getActiveDynamicFields(
@@ -270,6 +298,52 @@ export function buildEmailTemplatePrompt(
   isFollowUp: boolean,
   options?: EmailTemplateRenderOptions
 ): string {
+  if (templateId === 'custom-email') {
+    const userRequest = (options?.customPrompt ?? '').trim();
+    const header = [
+      'Draft a professional, well-formatted customer support email body based on the ticket context and the user request below.',
+      '',
+      'User request:',
+      userRequest || 'Write a clear, helpful customer update based on the latest ticket context.',
+      '',
+      'Formatting rules:',
+      '- Return ONLY the email body in clean Markdown (use **bold** for key terms/labels, `- ` bullets or numbered lists for steps, and short readable paragraphs).',
+      '- Do NOT wrap the response in JSON or a code block.',
+      '- Do NOT include any opening greeting (e.g., "Hi ...", "Hello ...", "Dear ...") — the customer @mention greeting is added automatically.',
+      '- Do NOT include any closing signature or sign-off (e.g., "Best regards", "Regards", "Thanks") — the engineer has their own signature.',
+    ].join('\n');
+
+    if (isFollowUp) {
+      return [
+        `Using the context and images already shared in this chat for ${context.issueKey ?? 'this ticket'}:`,
+        '',
+        header,
+      ].join('\n');
+    }
+
+    const formattedContext = options?.attachedContextFilename
+      ? `The complete, untruncated Jira ticket context is attached as \`${options.attachedContextFilename}\`. Read the entire attached file carefully before drafting the email.`
+      : formatTicketContextForPrompt(context, {
+          includeRawHttp: settings.includeRawHttp,
+          maxChars: settings.maxContextChars,
+        });
+
+    const imageInstruction =
+      context.images.length > 0
+        ? `There are ${context.images.length} attached ticket image(s). Inspect every attached image carefully for error details, IDs, or screenshots.`
+        : 'No images were found on this ticket.';
+
+    return [
+      'You are an aCloud Support assistant.',
+      imageInstruction,
+      '',
+      header,
+      '',
+      '---',
+      formattedContext,
+    ].join('\n');
+  }
+
   const template = getEmailTemplate(templateId);
   const fields = getActiveDynamicFields(templateId, options);
   const schemaLines = fields
@@ -682,6 +756,19 @@ export function renderEmailTemplate(
         'Thank you for your cooperation and support.',
       ].join('\n\n');
 
+      return wrapWithGreeting('Hi ', bodyMd, bodyHtml, bodyPlain);
+    }
+
+    case 'custom-email': {
+      const rawBody = cleanVal(
+        dynamicValues?.body,
+        'Thank you for reaching out. We are reviewing your request and will get back to you shortly.'
+      );
+      const bodyMd = stripAccidentalGreetingAndSignOff(rawBody);
+      const bodyHtml = markdownToProseMirrorHtml(bodyMd);
+      const bodyPlain = bodyMd
+        .replace(/\*\*(.*?)\*\*/g, '$1')
+        .replace(/`([^`]+)`/g, '$1');
       return wrapWithGreeting('Hi ', bodyMd, bodyHtml, bodyPlain);
     }
   }

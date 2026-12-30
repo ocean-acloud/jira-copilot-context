@@ -17,7 +17,7 @@ const SAMPLE_VARS = {
 };
 
 describe('EMAIL_TEMPLATES', () => {
-  it('defines all 9 unique templates with exact AI vs Instant flags', () => {
+  it('defines all 10 unique templates with exact AI vs Instant flags', () => {
     expect(EMAIL_TEMPLATES.map((t) => t.id)).toEqual([
       'first-response',
       'acknowledgement-routing',
@@ -28,6 +28,7 @@ describe('EMAIL_TEMPLATES', () => {
       'third-follow-up',
       'cx-confirmed-closure',
       'wrong-ticket-reopen',
+      'custom-email',
     ]);
 
     expect(getEmailTemplate('first-response').requiresCopilot).toBe(true);
@@ -36,6 +37,7 @@ describe('EMAIL_TEMPLATES', () => {
     expect(getEmailTemplate('status-follow-up').requiresCopilot).toBe(true);
     expect(getEmailTemplate('third-follow-up').requiresCopilot).toBe(true);
     expect(getEmailTemplate('cx-confirmed-closure').requiresCopilot).toBe(true);
+    expect(getEmailTemplate('custom-email').requiresCopilot).toBe(true);
 
     expect(getEmailTemplate('first-follow-up').requiresCopilot).toBe(false);
     expect(getEmailTemplate('second-follow-up').requiresCopilot).toBe(false);
@@ -51,6 +53,7 @@ describe('EMAIL_TEMPLATES', () => {
         tenantId: 'tenant-123',
         resolutionOrInfo: 'Pending LAN test.',
         resolution: 'Reset VPN profile and verified connection.',
+        body: 'Here is an update on your **VPN** issue.\n\n- Step 1\n- Step 2',
       });
 
       expect(rendered.markdown.toLowerCase()).not.toContain('best regards');
@@ -211,5 +214,34 @@ describe('EMAIL_TEMPLATES', () => {
       { includeProbing: true }
     );
     expect(withProbingPrompt).toContain('"probingOrResolution"');
+  });
+
+  it('builds Markdown prompt and strips duplicate greeting/sign-off for custom-email', () => {
+    const ctx: JiraTicketContext = {
+      issueKey: 'MSS-2387',
+      pageUrl: 'https://acloud-asia.atlassian.net/browse/MSS-2387',
+      pageTitle: 'MSS-2387',
+      capturedAt: Date.now(),
+      httpResponses: [],
+      images: [],
+    };
+    const customPrompt = buildEmailTemplatePrompt(
+      'custom-email',
+      ctx,
+      DEFAULT_SETTINGS,
+      true,
+      { customPrompt: 'Ask customer to confirm VPN client version and schedule a call.' }
+    );
+    expect(customPrompt).toContain('Ask customer to confirm VPN client version and schedule a call.');
+    expect(customPrompt).not.toContain('```json');
+
+    const rendered = renderEmailTemplate('custom-email', SAMPLE_VARS, {
+      body: 'Hello Alice,\n\nWe checked the **VPN logs** and found:\n\n- Error 809 on gateway\n- Firewall port blocked\n\nBest regards,\nOcean',
+    });
+    expect(rendered.markdown).toContain('Hi @Alice Tan,');
+    expect(rendered.markdown).not.toContain('Hello Alice,');
+    expect(rendered.markdown.toLowerCase()).not.toContain('best regards');
+    expect(rendered.html).toContain('<strong>VPN logs</strong>');
+    expect(rendered.html).toContain('<ul><li><p>Error 809 on gateway</p></li>');
   });
 });
