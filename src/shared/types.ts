@@ -28,6 +28,7 @@ export type PresetId =
 export type EmailTemplateId =
   | 'first-response'
   | 'acknowledgement-routing'
+  | 'one-it-routing-nssg-itops'
   | 'status-follow-up'
   | 'first-follow-up'
   | 'second-follow-up'

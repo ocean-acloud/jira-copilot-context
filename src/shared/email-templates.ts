@@ -77,6 +77,16 @@ export const EMAIL_TEMPLATES: EmailTemplateDefinition[] = [
     ],
   },
   {
+    id: 'one-it-routing-nssg-itops',
+    name: 'One IT - Route to NSSG / IT Ops',
+    description:
+      'Instant One IT Helpdesk acknowledgement confirming receipt and routing to the NSSG / IT Ops team.',
+    requiresCopilot: false,
+    hasCustomerMention: true,
+    greetingPrefix: 'Hello ',
+    dynamicFields: [],
+  },
+  {
     id: 'status-follow-up',
     name: 'Current Status Follow Up',
     description:
@@ -409,6 +419,31 @@ export function renderEmailTemplate(
         'Your ticket is currently being routed to the next available engineer who will assist you further. We kindly appreciate your patience and will get back to you with an update as soon as possible.',
         'In the meantime, please feel free to reply to this email if you have any additional details, screenshots, or updates to share.',
         'Thank you for your understanding and patience.',
+      ].join('\n\n');
+
+      return wrapWithGreeting('Hello ', bodyMd, bodyHtml, bodyPlain);
+    }
+
+    case 'one-it-routing-nssg-itops': {
+      const bodyMd = [
+        'Thank you for contacting **One IT Helpdesk**.',
+        'We acknowledge receipt of your request. Our team has reviewed the initial details and is routing your ticket to the **NSSG / IT Ops team** for further review and assistance.',
+        'We will keep you updated as soon as there is progress. In the meantime, please feel free to reply to this email if you have any additional details to share.',
+        'Thank you for your patience and understanding.',
+      ].join('\n\n');
+
+      const bodyHtml = [
+        '<p>Thank you for contacting <strong>One IT Helpdesk</strong>.</p>',
+        '<p>We acknowledge receipt of your request. Our team has reviewed the initial details and is routing your ticket to the <strong>NSSG / IT Ops team</strong> for further review and assistance.</p>',
+        '<p>We will keep you updated as soon as there is progress. In the meantime, please feel free to reply to this email if you have any additional details to share.</p>',
+        '<p>Thank you for your patience and understanding.</p>',
+      ].join('');
+
+      const bodyPlain = [
+        'Thank you for contacting One IT Helpdesk.',
+        'We acknowledge receipt of your request. Our team has reviewed the initial details and is routing your ticket to the NSSG / IT Ops team for further review and assistance.',
+        'We will keep you updated as soon as there is progress. In the meantime, please feel free to reply to this email if you have any additional details to share.',
+        'Thank you for your patience and understanding.',
       ].join('\n\n');
 
       return wrapWithGreeting('Hello ', bodyMd, bodyHtml, bodyPlain);

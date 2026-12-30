@@ -17,10 +17,11 @@ const SAMPLE_VARS = {
 };
 
 describe('EMAIL_TEMPLATES', () => {
-  it('defines all 8 unique templates with exact AI vs Instant flags', () => {
+  it('defines all 9 unique templates with exact AI vs Instant flags', () => {
     expect(EMAIL_TEMPLATES.map((t) => t.id)).toEqual([
       'first-response',
       'acknowledgement-routing',
+      'one-it-routing-nssg-itops',
       'status-follow-up',
       'first-follow-up',
       'second-follow-up',
@@ -35,6 +36,7 @@ describe('EMAIL_TEMPLATES', () => {
     expect(getEmailTemplate('third-follow-up').requiresCopilot).toBe(true);
     expect(getEmailTemplate('cx-confirmed-closure').requiresCopilot).toBe(true);
 
+    expect(getEmailTemplate('one-it-routing-nssg-itops').requiresCopilot).toBe(false);
     expect(getEmailTemplate('first-follow-up').requiresCopilot).toBe(false);
     expect(getEmailTemplate('second-follow-up').requiresCopilot).toBe(false);
     expect(getEmailTemplate('wrong-ticket-reopen').requiresCopilot).toBe(false);
@@ -139,6 +141,13 @@ describe('EMAIL_TEMPLATES', () => {
     expect(routing.markdown.toLowerCase()).toContain('routed to the next available engineer');
     expect(routing.html).toContain('<strong>aCloud Support</strong>');
     expect(routing.markdown.toLowerCase()).not.toContain('best regards');
+
+    const oneItRouting = renderEmailTemplate('one-it-routing-nssg-itops', SAMPLE_VARS);
+    expect(oneItRouting.markdown).toContain('@Alice Tan');
+    expect(oneItRouting.markdown).toContain('**One IT Helpdesk**');
+    expect(oneItRouting.markdown).toContain('**NSSG / IT Ops team**');
+    expect(oneItRouting.html).toContain('<strong>NSSG / IT Ops team</strong>');
+    expect(oneItRouting.markdown.toLowerCase()).not.toContain('best regards');
 
     const statusUpdate = renderEmailTemplate('status-follow-up', SAMPLE_VARS, {
       currentStatus: 'We reproduced the VPN timeout and escalated to the firewall team.',
