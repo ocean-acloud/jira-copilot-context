@@ -6,6 +6,7 @@ import type {
   EmailTemplateId,
   ExtensionSettings,
   JiraTicketContext,
+  JiraUserInfo,
   RoutingTeam,
 } from './types';
 
@@ -291,6 +292,90 @@ export function getActiveDynamicFields(
   return template.dynamicFields;
 }
 
+export interface ReplyCommentEntry {
+  author?: JiraUserInfo & { accountType?: string };
+  isPublic?: boolean;
+  created?: string;
+}
+
+function sameUser(a?: JiraUserInfo, b?: JiraUserInfo): boolean {
+  if (!a || !b) return false;
+  if (a.accountId && b.accountId) return a.accountId === b.accountId;
+  if (a.emailAddress && b.emailAddress) {
+    return a.emailAddress.trim().toLowerCase() === b.emailAddress.trim().toLowerCase();
+  }
+  return false;
+}
+
+function emailDomain(email?: string): string {
+  if (!email) return '';
+  const at = email.lastIndexOf('@');
+  return at >= 0 ? email.slice(at + 1).trim().toLowerCase() : '';
+}
+
+export function resolveReplyRecipient(input: {
+  reporter?: JiraUserInfo;
+  participants?: JiraUserInfo[];
+  currentUser?: JiraUserInfo;
+  assignee?: JiraUserInfo;
+  comments?: ReplyCommentEntry[];
+}): JiraUserInfo | undefined {
+  const { reporter, participants = [], currentUser, assignee, comments = [] } = input;
+  const knownCustomers = [reporter, ...participants].filter(
+    (u): u is JiraUserInfo => Boolean(u)
+  );
+
+  const enrichUser = (u: JiraUserInfo): JiraUserInfo => {
+    const match = knownCustomers.find((kc) => sameUser(kc, u));
+    return {
+      accountId: u.accountId ?? match?.accountId,
+      displayName: u.displayName ?? match?.displayName,
+      emailAddress: u.emailAddress ?? match?.emailAddress,
+    };
+  };
+
+  const currentDomain = emailDomain(currentUser?.emailAddress);
+  const reporterDomain = emailDomain(reporter?.emailAddress);
+  const agentDomain =
+    currentDomain && reporterDomain && currentDomain !== reporterDomain ? currentDomain : '';
+
+  const ordered = comments.map((comment, idx) => ({ comment, idx }));
+  ordered.sort((a, b) => {
+    const ta = a.comment.created ? Date.parse(a.comment.created) : Number.NaN;
+    const tb = b.comment.created ? Date.parse(b.comment.created) : Number.NaN;
+    if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) {
+      return ta - tb;
+    }
+    return a.idx - b.idx;
+  });
+
+  for (let i = ordered.length - 1; i >= 0; i--) {
+    const c = ordered[i].comment;
+    if (!c.author || c.isPublic === false) continue;
+    if (c.author.accountType === 'app') continue;
+    if (sameUser(c.author, currentUser) || sameUser(c.author, assignee)) continue;
+
+    if (knownCustomers.some((kc) => sameUser(kc, c.author))) {
+      return enrichUser(c.author);
+    }
+    if (c.isPublic === true) {
+      if (agentDomain && emailDomain(c.author.emailAddress) === agentDomain) continue;
+      return enrichUser(c.author);
+    }
+  }
+
+  return reporter;
+}
+
+function buildRecipientPromptNote(context: JiraTicketContext): string {
+  const recipient = context.replyRecipient;
+  if (!recipient || sameUser(recipient, context.reporter)) return '';
+  const recipientName = recipient.displayName || recipient.emailAddress || 'the customer';
+  const reporterName =
+    context.reporter?.displayName || context.reporter?.emailAddress || 'the original reporter';
+  return `Note: You are replying to ${recipientName} (the request participant who most recently replied on this ticket, rather than the original reporter ${reporterName}). Address the email to them.`;
+}
+
 export function buildEmailTemplatePrompt(
   templateId: EmailTemplateId,
   context: JiraTicketContext,
@@ -298,10 +383,13 @@ export function buildEmailTemplatePrompt(
   isFollowUp: boolean,
   options?: EmailTemplateRenderOptions
 ): string {
+  const recipientNote = buildRecipientPromptNote(context);
+
   if (templateId === 'custom-email') {
     const userRequest = (options?.customPrompt ?? '').trim();
     const header = [
       'Draft a professional, well-formatted customer support email body based on the ticket context and the user request below.',
+      ...(recipientNote ? [recipientNote] : []),
       '',
       'User request:',
       userRequest || 'Write a clear, helpful customer update based on the latest ticket context.',
@@ -353,6 +441,7 @@ export function buildEmailTemplatePrompt(
   const keys = fields.map((f) => f.key);
   const header = [
     `Fill ONLY the dynamic fields for the "${template.name}" aCloud Support email template.`,
+    ...(recipientNote ? [recipientNote] : []),
     'Do NOT include greetings, signatures, or "Best Regards".',
     'Keep each value concise, accurate, and ready to paste into a customer email.',
     'Use `- ` bullets when listing multiple items or probing questions.',

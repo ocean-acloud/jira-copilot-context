@@ -6,6 +6,7 @@ import {
   buildEmailTemplatePrompt,
   getEmailTemplate,
   renderEmailTemplate,
+  resolveReplyRecipient,
 } from '../email-templates';
 import { DEFAULT_SETTINGS } from '../storage';
 import type { JiraTicketContext } from '../types';
@@ -243,5 +244,102 @@ describe('EMAIL_TEMPLATES', () => {
     expect(rendered.markdown.toLowerCase()).not.toContain('best regards');
     expect(rendered.html).toContain('<strong>VPN logs</strong>');
     expect(rendered.html).toContain('<ul><li><p>Error 809 on gateway</p></li>');
+  });
+});
+
+describe('resolveReplyRecipient', () => {
+  const reporter = {
+    accountId: 'rep-1',
+    displayName: 'Original Reporter',
+    emailAddress: 'reporter@customer.com',
+  };
+  const participant = {
+    accountId: 'part-1',
+    displayName: 'Active Participant',
+    emailAddress: 'colleague@customer.com',
+  };
+  const agent = {
+    accountId: 'agent-1',
+    displayName: 'Ocean Nguyen',
+    emailAddress: 'ocean@acloud.asia',
+  };
+  const assignee = {
+    accountId: 'agent-2',
+    displayName: 'Jatin Rajput',
+    emailAddress: 'jatin@acloud.asia',
+  };
+
+  it('returns the latest responding request participant over the original reporter', () => {
+    const resolved = resolveReplyRecipient({
+      reporter,
+      participants: [participant],
+      currentUser: agent,
+      assignee,
+      comments: [
+        { author: reporter, isPublic: true, created: '2026-12-28T01:00:00Z' },
+        { author: agent, isPublic: true, created: '2026-12-28T02:00:00Z' },
+        { author: participant, isPublic: true, created: '2026-12-28T03:00:00Z' },
+      ],
+    });
+    expect(resolved?.emailAddress).toBe('colleague@customer.com');
+  });
+
+  it('ignores internal notes, bots, and agent/assignee replies', () => {
+    const resolved = resolveReplyRecipient({
+      reporter,
+      participants: [participant],
+      currentUser: agent,
+      assignee,
+      comments: [
+        { author: participant, isPublic: true, created: '2026-12-28T03:00:00Z' },
+        { author: reporter, isPublic: false, created: '2026-12-28T04:00:00Z' },
+        { author: assignee, isPublic: true, created: '2026-12-28T05:00:00Z' },
+        {
+          author: { accountId: 'bot-1', displayName: 'Jira Bot', accountType: 'app' },
+          isPublic: true,
+          created: '2026-12-28T06:00:00Z',
+        },
+        {
+          author: {
+            accountId: 'other-agent',
+            displayName: 'Another Engineer',
+            emailAddress: 'helper@acloud.asia',
+          },
+          isPublic: true,
+          created: '2026-12-28T07:00:00Z',
+        },
+      ],
+    });
+    expect(resolved?.emailAddress).toBe('colleague@customer.com');
+  });
+
+  it('falls back to reporter when no customer comments exist', () => {
+    const resolved = resolveReplyRecipient({
+      reporter,
+      participants: [participant],
+      currentUser: agent,
+      assignee,
+      comments: [{ author: agent, isPublic: true, created: '2026-12-28T02:00:00Z' }],
+    });
+    expect(resolved?.emailAddress).toBe('reporter@customer.com');
+  });
+
+  it('adds participant addressing note to prompts when replyRecipient differs from reporter', () => {
+    const ctx: JiraTicketContext = {
+      issueKey: 'MSS-2405',
+      pageUrl: 'https://acloud-asia.atlassian.net/browse/MSS-2405',
+      pageTitle: 'MSS-2405',
+      capturedAt: Date.now(),
+      reporter,
+      replyRecipient: participant,
+      participants: [participant],
+      httpResponses: [],
+      images: [],
+    };
+    const prompt = buildEmailTemplatePrompt('custom-email', ctx, DEFAULT_SETTINGS, true, {
+      customPrompt: 'Confirm licence assignment.',
+    });
+    expect(prompt).toContain('Active Participant');
+    expect(prompt).toContain('Original Reporter');
   });
 });

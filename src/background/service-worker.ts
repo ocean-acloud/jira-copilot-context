@@ -956,11 +956,39 @@ async function askCopilotFromServiceWorker(
 
     let poll: CopilotPollResponse;
     try {
-      poll = (await chrome.tabs.sendMessage(tabId, {
-        type: 'COPILOT_POLL',
-        jobId,
-      })) as CopilotPollResponse;
+      poll = await new Promise<CopilotPollResponse>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          cleanup();
+          reject(new Error('COPILOT_POLL_IPC_TIMEOUT'));
+        }, 4000);
+        const onAbort = () => {
+          cleanup();
+          reject(new DOMException('Aborted', 'AbortError'));
+        };
+        const cleanup = () => {
+          clearTimeout(timer);
+          signal.removeEventListener('abort', onAbort);
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        chrome.tabs
+          .sendMessage(tabId, { type: 'COPILOT_POLL', jobId })
+          .then((res) => {
+            cleanup();
+            resolve(res as CopilotPollResponse);
+          })
+          .catch((err) => {
+            cleanup();
+            reject(err);
+          });
+      });
     } catch (err) {
+      if (signal.aborted) {
+        addLog('sw', 'warn', 'COPILOT_POLL_ABORTED', {
+          pollCount,
+          elapsedMs: Date.now() - startTime,
+        });
+        return { ok: false, cancelled: true, error: 'Cancelled by user.' };
+      }
       addLog('copilot', 'warn', 'COPILOT_POLL_ERROR', {
         pollCount,
         error: err instanceof Error ? err.message : String(err),
@@ -1302,10 +1330,11 @@ async function handleRunPreset(
     // --- Static Email Templates (no Copilot needed — fast lightweight meta + instant prefill) ---
     if (isEmailTemplate && selectedTemplate && !selectedTemplate.requiresCopilot) {
       const context = await performExtractMeta(tab.id!, lockRes.signal);
+      const recipient = context.replyRecipient ?? context.reporter;
       const rendered = renderEmailTemplate(selectedTemplate.id, {
         reporterName:
-          context.reporter?.displayName ||
-          context.reporter?.emailAddress ||
+          recipient?.displayName ||
+          recipient?.emailAddress ||
           'Customer',
         currentUser: context.currentUser?.displayName || '',
         issueSummary: context.issueSummary || context.domFallback?.summary || '',
@@ -1326,7 +1355,7 @@ async function handleRunPreset(
           greetingPrefix: rendered.greetingPrefix,
           bodyAfterMentionHtml: rendered.bodyAfterMentionHtml,
           bodyAfterMentionPlain: rendered.bodyAfterMentionPlain,
-          reporter: context.reporter,
+          reporter: recipient,
         },
         lockRes.signal
       );
@@ -1717,12 +1746,13 @@ async function handleRunPreset(
         return rawUrl || undefined;
       })();
 
+      const recipient = emailContext.replyRecipient ?? emailContext.reporter;
       const rendered = renderEmailTemplate(
         selectedTemplate.id,
         {
           reporterName:
-            emailContext.reporter?.displayName ||
-            emailContext.reporter?.emailAddress ||
+            recipient?.displayName ||
+            recipient?.emailAddress ||
             'Customer',
           currentUser: emailContext.currentUser?.displayName || '',
           issueSummary:
@@ -1757,7 +1787,7 @@ async function handleRunPreset(
           greetingPrefix: rendered.greetingPrefix,
           bodyAfterMentionHtml: rendered.bodyAfterMentionHtml,
           bodyAfterMentionPlain: rendered.bodyAfterMentionPlain,
-          reporter: emailContext.reporter,
+          reporter: recipient,
         },
         lockRes.signal
       );

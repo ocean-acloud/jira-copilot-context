@@ -8,6 +8,8 @@ import {
 import {
   MENTION_ID_PLACEHOLDER,
   MENTION_NAME_PLACEHOLDER,
+  resolveReplyRecipient,
+  type ReplyCommentEntry,
 } from '../shared/email-templates';
 import type {
   BackgroundToJiraMessage,
@@ -1204,6 +1206,75 @@ async function collectMyTickets(
   return { ok: true, myTickets, imageTasks };
 }
 
+function extractParticipantsFromJsm(jsmRequest: unknown): JiraUserInfo[] {
+  if (!jsmRequest || typeof jsmRequest !== 'object') return [];
+  const rawParticipants = (
+    jsmRequest as {
+      participants?: JiraUserInfo[] | { values?: JiraUserInfo[] };
+    }
+  ).participants;
+  const list = Array.isArray(rawParticipants)
+    ? rawParticipants
+    : Array.isArray(rawParticipants?.values)
+      ? rawParticipants.values
+      : [];
+  const result: JiraUserInfo[] = [];
+  for (const p of list) {
+    if (!p || typeof p !== 'object') continue;
+    result.push({
+      accountId: p.accountId,
+      displayName: p.displayName,
+      emailAddress: p.emailAddress,
+    });
+  }
+  return result;
+}
+
+function normalizeCommentsForRecipient(
+  jsmCommentsData: unknown,
+  restCommentsData: unknown
+): ReplyCommentEntry[] {
+  const jsmValues = (
+    jsmCommentsData as
+      | {
+          values?: Array<{
+            author?: JiraUserInfo & { accountType?: string };
+            public?: boolean;
+            created?: string | { iso8601?: string };
+          }>;
+        }
+      | undefined
+  )?.values;
+  if (Array.isArray(jsmValues) && jsmValues.length > 0) {
+    return jsmValues.map((c) => ({
+      author: c.author,
+      isPublic: c.public,
+      created: typeof c.created === 'string' ? c.created : c.created?.iso8601,
+    }));
+  }
+
+  const restComments = (
+    restCommentsData as
+      | {
+          comments?: Array<{
+            author?: JiraUserInfo & { accountType?: string };
+            jsdPublic?: boolean;
+            created?: string;
+          }>;
+        }
+      | undefined
+  )?.comments;
+  if (Array.isArray(restComments) && restComments.length > 0) {
+    return restComments.map((c) => ({
+      author: c.author,
+      isPublic: c.jsdPublic !== false,
+      created: c.created,
+    }));
+  }
+
+  return [];
+}
+
 async function collectTicketContext(lightweight = false): Promise<JiraCollectContextResponse> {
   resetBuffersIfIssueChanged();
 
@@ -1217,19 +1288,18 @@ async function collectTicketContext(lightweight = false): Promise<JiraCollectCon
 
   if (issueKey && lightweight) {
     // Fast path for Instant templates & AI email follow-ups (<300ms, no pagination/images)
-    const [issueMeta, myselfData] = await Promise.all([
+    const [issueMeta, jsmData, jsmCommentsData, myselfData] = await Promise.all([
       fetchJsonSafe(
-        `${origin}/rest/api/3/issue/${encodeURIComponent(issueKey)}?fields=summary,reporter`
+        `${origin}/rest/api/3/issue/${encodeURIComponent(issueKey)}?fields=summary,reporter,assignee`
       ),
+      fetchJsonSafe(
+        `${origin}/rest/servicedeskapi/request/${encodeURIComponent(issueKey)}?expand=participant`
+      ),
+      fetchAllJsmComments(origin, issueKey),
       fetchJsonSafe(`${origin}/rest/api/3/myself`),
     ]);
     restIssue = issueMeta;
-    const fields = (issueMeta as { fields?: { reporter?: JiraUserInfo } } | undefined)?.fields;
-    if (!fields?.reporter?.emailAddress) {
-      jsmRequest = await fetchJsonSafe(
-        `${origin}/rest/servicedeskapi/request/${encodeURIComponent(issueKey)}`
-      );
-    }
+    jsmRequest = jsmData;
     if (myselfData && typeof myselfData === 'object') {
       const m = myselfData as JiraUserInfo;
       currentUser = {
@@ -1241,7 +1311,15 @@ async function collectTicketContext(lightweight = false): Promise<JiraCollectCon
 
     const domFallback = scrapeDomFallback();
     const restFields = (
-      restIssue as { fields?: { summary?: string; reporter?: JiraUserInfo } } | undefined
+      restIssue as
+        | {
+            fields?: {
+              summary?: string;
+              reporter?: JiraUserInfo;
+              assignee?: JiraUserInfo;
+            };
+          }
+        | undefined
     )?.fields;
     const jsmReporter = (jsmRequest as { reporter?: JiraUserInfo } | undefined)?.reporter;
     const reporter: JiraUserInfo | undefined =
@@ -1252,6 +1330,14 @@ async function collectTicketContext(lightweight = false): Promise<JiraCollectCon
             emailAddress: restFields?.reporter?.emailAddress ?? jsmReporter?.emailAddress,
           }
         : undefined;
+    const participants = extractParticipantsFromJsm(jsmRequest);
+    const replyRecipient = resolveReplyRecipient({
+      reporter,
+      participants,
+      currentUser,
+      assignee: restFields?.assignee,
+      comments: normalizeCommentsForRecipient(jsmCommentsData, undefined),
+    });
 
     return {
       ok: true,
@@ -1263,6 +1349,8 @@ async function collectTicketContext(lightweight = false): Promise<JiraCollectCon
         capturedAt: Date.now(),
         currentUser,
         reporter,
+        replyRecipient,
+        participants,
         domFallback,
         httpResponses: [],
         images: [],
@@ -1272,6 +1360,7 @@ async function collectTicketContext(lightweight = false): Promise<JiraCollectCon
     };
   }
 
+  let fullJsmCommentsData: unknown | undefined;
   if (issueKey) {
     const [rawIssueData, commentsData, jsmData, jsmCommentsData, remoteLinksData, myselfData] =
       await Promise.all([
@@ -1291,6 +1380,7 @@ async function collectTicketContext(lightweight = false): Promise<JiraCollectCon
     restIssue = await fetchAllChangelog(origin, issueKey, rawIssueData);
     restComments = commentsData;
     jsmRequest = jsmData;
+    fullJsmCommentsData = jsmCommentsData;
     if (myselfData && typeof myselfData === 'object') {
       const m = myselfData as JiraUserInfo;
       currentUser = {
@@ -1409,7 +1499,13 @@ async function collectTicketContext(lightweight = false): Promise<JiraCollectCon
   const domFallback = scrapeDomFallback();
   const restFields = (
     restIssue as
-      | { fields?: { summary?: string; reporter?: JiraUserInfo } }
+      | {
+          fields?: {
+            summary?: string;
+            reporter?: JiraUserInfo;
+            assignee?: JiraUserInfo;
+          };
+        }
       | undefined
   )?.fields;
   const jsmReporter = (
@@ -1425,6 +1521,15 @@ async function collectTicketContext(lightweight = false): Promise<JiraCollectCon
         }
       : undefined;
 
+  const participants = extractParticipantsFromJsm(jsmRequest);
+  const replyRecipient = resolveReplyRecipient({
+    reporter,
+    participants,
+    currentUser,
+    assignee: restFields?.assignee,
+    comments: normalizeCommentsForRecipient(fullJsmCommentsData, restComments),
+  });
+
   const issueSummary = restFields?.summary ?? domFallback.summary;
 
   const context: JiraTicketContext = {
@@ -1435,6 +1540,8 @@ async function collectTicketContext(lightweight = false): Promise<JiraCollectCon
     capturedAt: Date.now(),
     currentUser,
     reporter,
+    replyRecipient,
+    participants,
     restIssue,
     restComments,
     jsmRequest,

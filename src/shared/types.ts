@@ -107,6 +107,8 @@ export interface JiraTicketContext {
   capturedAt: number;
   currentUser?: JiraUserInfo;
   reporter?: JiraUserInfo;
+  replyRecipient?: JiraUserInfo;
+  participants?: JiraUserInfo[];
   restIssue?: unknown;
   restComments?: unknown;
   jsmRequest?: unknown;

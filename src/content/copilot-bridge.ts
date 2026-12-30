@@ -1195,10 +1195,47 @@ function latestTurnHasCompletionBar(latestNode: Element | null): boolean {
   );
 }
 
+function scrollChatToBottom(): void {
+  const candidates = new Set<HTMLElement>();
+  const latestMsg = querySelectorAllDeep(ASSISTANT_MESSAGE_SELECTORS).pop();
+  if (latestMsg instanceof HTMLElement) {
+    let curr: HTMLElement | null = latestMsg.parentElement;
+    while (curr && curr !== document.body) {
+      if (curr.scrollHeight > curr.clientHeight + 20) {
+        candidates.add(curr);
+      }
+      curr = curr.parentElement;
+    }
+  }
+  for (const container of querySelectorAllDeepUnion(['[role="main"]', 'main'])) {
+    if (container instanceof HTMLElement && container.scrollHeight > container.clientHeight + 20) {
+      candidates.add(container);
+    }
+    if (container instanceof HTMLElement) {
+      for (const child of container.querySelectorAll('*')) {
+        if (child instanceof HTMLElement && child.scrollHeight > child.clientHeight + 20) {
+          const overflow = window.getComputedStyle(child).overflowY;
+          if (overflow === 'auto' || overflow === 'scroll') {
+            candidates.add(child);
+          }
+        }
+      }
+    }
+  }
+  for (const el of candidates) {
+    try {
+      el.scrollTop = el.scrollHeight;
+    } catch {
+      // ignore non-scrollable edge cases
+    }
+  }
+}
+
 interface ActivePollState {
   jobId: string;
   baselineCount: number;
   baselineLastText: string;
+  baselineTexts: Set<string>;
   baselineFeedbackCount: number;
   submittedPrompt: string;
   submittedAt: number;
@@ -1238,9 +1275,12 @@ async function handleSubmit(
     }
 
     const composer = await waitForComposer(controller.signal);
+    scrollChatToBottom();
+    await sleep(100, controller.signal);
     const baseline = readAssistantMessages(prompt);
     const baselineCount = baseline.length;
     const baselineLastText = baselineCount > 0 ? baseline[baselineCount - 1] : '';
+    const baselineTexts = new Set(baseline.map(normalizeCompare));
     const baselineFeedbackCount = countVisibleFeedbackButtons().count;
 
     // Always attach ALL captured ticket images (+ full context .txt file when oversized)
@@ -1259,6 +1299,7 @@ async function handleSubmit(
       jobId,
       baselineCount,
       baselineLastText,
+      baselineTexts,
       baselineFeedbackCount,
       submittedPrompt: prompt,
       submittedAt: Date.now(),
@@ -1317,19 +1358,19 @@ function handlePoll(jobId: string): CopilotPollResponse {
     };
   }
 
+  scrollChatToBottom();
   const msgResult = readAssistantMessagesWithMeta(activePollState.submittedPrompt);
   const messages = msgResult.texts;
   const latestText = messages.length > 0 ? messages[messages.length - 1] : '';
+  const latestNorm = latestText ? normalizeCompare(latestText) : '';
   const hasNewContent =
-    messages.length > activePollState.baselineCount ||
-    (latestText.length > 0 && latestText !== activePollState.baselineLastText);
+    latestText.length > 0 && !activePollState.baselineTexts.has(latestNorm);
   const streamDebug = getStreamingDebug();
   const streaming = streamDebug.streaming;
   const feedback = countVisibleFeedbackButtons();
   const feedbackCount = feedback.count;
   const turnHasBar = latestTurnHasCompletionBar(msgResult.latestNode);
-  const hasCompletionBar =
-    feedbackCount > activePollState.baselineFeedbackCount && turnHasBar;
+  const hasCompletionBar = hasNewContent && turnHasBar;
   const composerRemainingLen = activePollState.composer
     ? (
         activePollState.composer.innerText ||
