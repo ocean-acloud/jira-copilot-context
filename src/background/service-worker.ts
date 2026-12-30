@@ -1695,6 +1695,19 @@ async function handleRunPreset(
         rawResponsePreview: responseText.slice(0, 260),
       });
 
+      const issueKeyForLink = emailContext.issueKey ?? tabIssueKey ?? undefined;
+      const ticketUrlForLink = (() => {
+        const rawUrl = emailContext.pageUrl || tab.url || '';
+        if (issueKeyForLink && rawUrl) {
+          try {
+            return `${new URL(rawUrl).origin}/browse/${issueKeyForLink}`;
+          } catch {
+            return rawUrl;
+          }
+        }
+        return rawUrl || undefined;
+      })();
+
       const rendered = renderEmailTemplate(
         selectedTemplate.id,
         {
@@ -1705,12 +1718,20 @@ async function handleRunPreset(
           currentUser: emailContext.currentUser?.displayName || '',
           issueSummary:
             emailContext.issueSummary || emailContext.domFallback?.summary || '',
+          issueKey: issueKeyForLink,
+          ticketUrl: ticketUrlForLink,
         },
         dynamicValues,
         { includeProbing: message.includeProbing }
       );
 
       responseText = rendered.markdown;
+      if (rendered.teamsAnnouncement) {
+        parsedEmailFields = {
+          'Teams Announcement': rendered.teamsAnnouncement,
+          'Customer Email': rendered.markdown,
+        };
+      }
 
       await updateLock({
         phase: 'filling_page',

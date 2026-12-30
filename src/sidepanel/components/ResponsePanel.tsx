@@ -194,7 +194,7 @@ export function ResponsePanel({ result, isLocked, onClear }: ResponsePanelProps)
                 </button>
               </div>
               <div className="mt-1">
-                {key === 'body' ? (
+                {key === 'body' || key === 'Customer Email' ? (
                   <MarkdownContent content={value} />
                 ) : (
                   <p className="whitespace-pre-wrap break-words text-xs text-slate-800 dark:text-slate-200">

@@ -21,6 +21,8 @@ export interface EmailTemplateVars {
   reporterName: string;
   currentUser: string;
   issueSummary: string;
+  issueKey?: string;
+  ticketUrl?: string;
 }
 
 export interface RenderedEmailTemplate {
@@ -31,6 +33,7 @@ export interface RenderedEmailTemplate {
   bodyAfterMentionHtml: string;
   bodyAfterMentionPlain: string;
   hasCustomerMention: boolean;
+  teamsAnnouncement?: string;
 }
 
 export const MENTION_ID_PLACEHOLDER = '__MENTION_ID__';
@@ -464,7 +467,22 @@ export function renderEmailTemplate(
         'Thank you for your patience and understanding.',
       ].join('\n\n');
 
-      return wrapWithGreeting('Hello ', bodyMd, bodyHtml, bodyPlain);
+      const teamsLines = [
+        'Hi NSSG / IT Ops Team,',
+        '',
+        vars.issueKey
+          ? `I have routed ticket ${vars.issueKey} to your queue for further review and assistance.`
+          : 'I have routed 1 ticket to your queue for further review and assistance.',
+        `Summary: ${requestSummary}`,
+        ...(vars.ticketUrl ? ['', vars.ticketUrl] : []),
+        '',
+        'Please help take a look when available. Thank you!',
+      ];
+
+      return {
+        ...wrapWithGreeting('Hello ', bodyMd, bodyHtml, bodyPlain),
+        teamsAnnouncement: teamsLines.join('\n'),
+      };
     }
 
     case 'status-follow-up': {
