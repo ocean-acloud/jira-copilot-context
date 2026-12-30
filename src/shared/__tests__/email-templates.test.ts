@@ -4,9 +4,12 @@ import {
   MENTION_ID_PLACEHOLDER,
   MENTION_NAME_PLACEHOLDER,
   buildEmailTemplatePrompt,
+  extractRecipientOverride,
   getEmailTemplate,
   renderEmailTemplate,
   resolveReplyRecipient,
+  resolveRequestedRecipientFromPrompt,
+  resolveTargetRecipientFromOverride,
 } from '../email-templates';
 import { DEFAULT_SETTINGS } from '../storage';
 import type { JiraTicketContext } from '../types';
@@ -341,5 +344,44 @@ describe('resolveReplyRecipient', () => {
     });
     expect(prompt).toContain('Active Participant');
     expect(prompt).toContain('Original Reporter');
+  });
+
+  it('extracts RECIPIENT override line and resolves requested recipients flexibly', () => {
+    const extracted = extractRecipientOverride(
+      'RECIPIENT: Charlie Lim <charlie@customer.com>\n\nPlease confirm your availability.'
+    );
+    expect(extracted.recipientQuery).toBe('Charlie Lim <charlie@customer.com>');
+    expect(extracted.body).toBe('Please confirm your availability.');
+
+    const noOverride = extractRecipientOverride('Normal email body.');
+    expect(noOverride.recipientQuery).toBeUndefined();
+    expect(noOverride.body).toBe('Normal email body.');
+
+    const charlie = {
+      accountId: 'p-2',
+      displayName: 'Charlie Lim',
+      emailAddress: 'charlie@customer.com',
+    };
+    const candidates = [reporter, participant, charlie];
+
+    expect(resolveTargetRecipientFromOverride('charlie@customer.com', candidates)?.accountId).toBe(
+      'p-2'
+    );
+    expect(resolveTargetRecipientFromOverride('Charlie', candidates)?.accountId).toBe('p-2');
+    expect(resolveTargetRecipientFromOverride('shimin@kdf.org.sg', candidates)).toEqual({
+      emailAddress: 'shimin@kdf.org.sg',
+      displayName: 'shimin@kdf.org.sg',
+    });
+
+    expect(
+      resolveRequestedRecipientFromPrompt('Please reply to Charlie about the schedule', candidates)
+        ?.accountId
+    ).toBe('p-2');
+    expect(
+      resolveRequestedRecipientFromPrompt(
+        'Email shimin@kdf.org.sg with the licence count',
+        candidates
+      )?.emailAddress
+    ).toBe('shimin@kdf.org.sg');
   });
 });

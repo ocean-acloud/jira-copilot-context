@@ -659,4 +659,13 @@ describe('markdownToProseMirrorHtml & buildInternalNotePrompt', () => {
       ].join('\n')
     );
   });
+
+  it('collapses double-bold markers and strips redundant bold inside headings', () => {
+    expect(cleanCopilotResponseText('Check ****VPN status**** now')).toBe(
+      'Check **VPN status** now'
+    );
+    expect(markdownToProseMirrorHtml('### **Summary**\n\nNormal text.')).toBe(
+      '<h3>Summary</h3><p>Normal text.</p>'
+    );
+  });
 });

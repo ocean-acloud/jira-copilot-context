@@ -376,6 +376,148 @@ function buildRecipientPromptNote(context: JiraTicketContext): string {
   return `Note: You are replying to ${recipientName} (the request participant who most recently replied on this ticket, rather than the original reporter ${reporterName}). Address the email to them.`;
 }
 
+function buildKnownPeopleBlock(context: JiraTicketContext): string {
+  const raw = [context.reporter, ...(context.participants ?? [])].filter(
+    (u): u is JiraUserInfo => Boolean(u && (u.displayName || u.emailAddress))
+  );
+  const seen = new Set<string>();
+  const lines: string[] = [];
+  for (const u of raw) {
+    const key = u.accountId
+      ? `id:${u.accountId}`
+      : u.emailAddress
+        ? `em:${u.emailAddress.trim().toLowerCase()}`
+        : `nm:${(u.displayName ?? '').trim().toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const label =
+      u.displayName && u.emailAddress
+        ? `${u.displayName} <${u.emailAddress}>`
+        : u.displayName || u.emailAddress || '';
+    if (label) lines.push(`- ${label}`);
+  }
+  return lines.length > 0 ? `Known ticket people:\n${lines.join('\n')}` : '';
+}
+
+export function extractRecipientOverride(rawResponse: string): {
+  recipientQuery?: string;
+  body: string;
+} {
+  const normalized = rawResponse.replace(/\r\n/g, '\n');
+  const lines = normalized.split('\n');
+  let firstIdx = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].trim().length > 0) {
+      firstIdx = i;
+      break;
+    }
+  }
+  if (firstIdx < 0) return { body: rawResponse };
+  const match = lines[firstIdx].trim().match(/^(?:\*\*)?recipient(?:\*\*)?\s*:\s*(.+)$/i);
+  if (!match) return { body: rawResponse };
+  let value = match[1].trim().replace(/^["'`]+|["'`]+$/g, '').trim();
+  if (value.startsWith('<') && value.endsWith('>')) {
+    value = value.slice(1, -1).trim();
+  }
+  if (!value || /^(?:none|default|n\/a|reporter)$/i.test(value)) {
+    return { body: lines.slice(firstIdx + 1).join('\n').trim() };
+  }
+  return {
+    recipientQuery: value,
+    body: lines.slice(firstIdx + 1).join('\n').trim(),
+  };
+}
+
+export function resolveTargetRecipientFromOverride(
+  query: string | undefined,
+  candidates: JiraUserInfo[]
+): JiraUserInfo | undefined {
+  const raw = (query ?? '').trim();
+  if (!raw) return undefined;
+
+  const emailMatch = raw.match(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/i);
+  const extractedEmail = emailMatch ? emailMatch[0].toLowerCase() : '';
+  const cleanedName = raw
+    .replace(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi, '')
+    .replace(/[<>"'`(),@]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (extractedEmail) {
+    const byEmail = candidates.find(
+      (c) => c.emailAddress?.trim().toLowerCase() === extractedEmail
+    );
+    if (byEmail) return byEmail;
+  }
+
+  const lowerName = (cleanedName || raw.replace(/^@+/, '')).toLowerCase();
+  if (lowerName) {
+    const exactName = candidates.find(
+      (c) => c.displayName?.trim().toLowerCase() === lowerName
+    );
+    if (exactName) return exactName;
+
+    const partial = candidates.find((c) => {
+      const dn = c.displayName?.trim().toLowerCase() ?? '';
+      const local = (c.emailAddress?.split('@')[0] ?? '').toLowerCase();
+      return (
+        (dn && (dn.includes(lowerName) || lowerName.includes(dn))) ||
+        (local && local === lowerName)
+      );
+    });
+    if (partial) return partial;
+  }
+
+  if (extractedEmail) {
+    return {
+      emailAddress: emailMatch![0],
+      displayName: cleanedName || emailMatch![0],
+    };
+  }
+  return { displayName: raw.replace(/^@+/, '') };
+}
+
+export function resolveRequestedRecipientFromPrompt(
+  prompt: string | undefined,
+  candidates: JiraUserInfo[]
+): JiraUserInfo | undefined {
+  const text = (prompt ?? '').trim();
+  if (!text) return undefined;
+
+  // Direct email mention anywhere in the prompt takes top priority
+  const anyEmail = text.match(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/i);
+  if (anyEmail) {
+    return resolveTargetRecipientFromOverride(anyEmail[0], candidates);
+  }
+
+  // Targeted phrase such as "reply to Charlie", "email Alice Tan", "tag Bob"
+  const phraseMatch = text.match(
+    /(?:reply\s+to|respond\s+to|email|write\s+to|address\s+to|tag|mention|tell|inform|ask|notify|for)\s+@?([a-z][a-z.'-]*(?:\s+[a-z][a-z.'-]*){0,2})/i
+  );
+  if (phraseMatch) {
+    const words = phraseMatch[1].trim().split(/\s+/);
+    for (let len = words.length; len >= 1; len--) {
+      const target = words.slice(0, len).join(' ');
+      const matched = resolveTargetRecipientFromOverride(target, candidates);
+      if (
+        matched &&
+        candidates.some(
+          (c) =>
+            (matched.accountId && c.accountId === matched.accountId) ||
+            (matched.emailAddress &&
+              c.emailAddress?.toLowerCase() === matched.emailAddress.toLowerCase()) ||
+            (matched.displayName &&
+              c.displayName?.toLowerCase() === matched.displayName.toLowerCase())
+        )
+      ) {
+        return matched;
+      }
+    }
+  }
+
+  return undefined;
+}
+
 export function buildEmailTemplatePrompt(
   templateId: EmailTemplateId,
   context: JiraTicketContext,
@@ -387,15 +529,18 @@ export function buildEmailTemplatePrompt(
 
   if (templateId === 'custom-email') {
     const userRequest = (options?.customPrompt ?? '').trim();
+    const knownPeopleBlock = buildKnownPeopleBlock(context);
     const header = [
       'Draft a professional, well-formatted customer support email body based on the ticket context and the user request below.',
       ...(recipientNote ? [recipientNote] : []),
+      ...(knownPeopleBlock ? ['', knownPeopleBlock] : []),
       '',
       'User request:',
       userRequest || 'Write a clear, helpful customer update based on the latest ticket context.',
       '',
       'Formatting rules:',
-      '- Return ONLY the email body in clean Markdown (use **bold** for key terms/labels, `- ` bullets or numbered lists for steps, and short readable paragraphs).',
+      '- If the user\'s request specifies replying to a particular person (even if they have not replied before), put a single first line `RECIPIENT: <their exact email or full name>` before the email body. If the user did not specify a particular person, omit the RECIPIENT line.',
+      '- Return ONLY the email body in clean Markdown. Use plain normal text for regular sentences; keep bolding minimal (only short section labels or key terms when truly needed — NEVER bold whole sentences or excessive words mid-sentence). Use `- ` bullets or numbered lists for steps.',
       '- Do NOT wrap the response in JSON or a code block.',
       '- Do NOT include any opening greeting (e.g., "Hi ...", "Hello ...", "Dear ...") — the customer @mention greeting is added automatically.',
       '- Do NOT include any closing signature or sign-off (e.g., "Best regards", "Regards", "Thanks") — the engineer has their own signature.',
@@ -444,6 +589,7 @@ export function buildEmailTemplatePrompt(
     ...(recipientNote ? [recipientNote] : []),
     'Do NOT include greetings, signatures, or "Best Regards".',
     'Keep each value concise, accurate, and ready to paste into a customer email.',
+    'Keep formatting natural and restrained: use plain normal text for sentences and avoid excessive **bold** formatting.',
     'Use `- ` bullets when listing multiple items or probing questions.',
     '',
     `Return ONLY a valid JSON object inside a \`\`\`json code block with these exact keys (${keys.join(', ')}):`,
@@ -534,7 +680,7 @@ export function renderEmailTemplate(
       const bodyMd = [
         'Greetings from **aCloud Support**!',
         `My name is **${agent}**, and I am the Cloud Support Associate who will be assisting you with this support request.`,
-        '**Based on the case description, we understand that:**',
+        'Based on the case description, we understand that:',
         understanding,
         ...(probing ? [probing] : []),
         'We are working on your request and will get back to you with an update soon.',
@@ -545,7 +691,7 @@ export function renderEmailTemplate(
       const bodyHtml = [
         '<p>Greetings from <strong>aCloud Support</strong>!</p>',
         `<p>My name is <strong>${escapeHtml(agent)}</strong>, and I am the Cloud Support Associate who will be assisting you with this support request.</p>`,
-        '<p><strong>Based on the case description, we understand that:</strong></p>',
+        '<p>Based on the case description, we understand that:</p>',
         formatTextBlockToHtml(understanding),
         ...(probing ? [formatTextBlockToHtml(probing)] : []),
         '<p>We are working on your request and will get back to you with an update soon.</p>',
@@ -818,7 +964,7 @@ export function renderEmailTemplate(
       const bodyMd = [
         'We have noticed that some new support requests are being submitted by replying to previously closed or existing ticket emails.',
         'Please note that our ticketing system uses email metadata to track conversations. Even if the content of the original email is removed, replying to an existing ticket email may cause the new request to be linked to a previous ticket.',
-        '**To ensure your request is routed and tracked correctly, please use one of the following methods when raising a new issue:**',
+        'To ensure your request is routed and tracked correctly, please use one of the following methods when raising a new issue:',
         '- Send a brand-new email to our support mailbox\n- Submit a new request through the support portal',
         'Please only reply to an existing ticket email when providing additional information or updates related to that specific ticket.',
         'Following this process helps us avoid delays, maintain accurate reporting, and ensure your request is assigned to the appropriate engineer promptly.',
@@ -828,7 +974,7 @@ export function renderEmailTemplate(
       const bodyHtml = [
         '<p>We have noticed that some new support requests are being submitted by replying to previously closed or existing ticket emails.</p>',
         '<p>Please note that our ticketing system uses email metadata to track conversations. Even if the content of the original email is removed, replying to an existing ticket email may cause the new request to be linked to a previous ticket.</p>',
-        '<p><strong>To ensure your request is routed and tracked correctly, please use one of the following methods when raising a new issue:</strong></p>',
+        '<p>To ensure your request is routed and tracked correctly, please use one of the following methods when raising a new issue:</p>',
         '<ul><li><p>Send a brand-new email to our support mailbox</p></li><li><p>Submit a new request through the support portal</p></li></ul>',
         '<p>Please only reply to an existing ticket email when providing additional information or updates related to that specific ticket.</p>',
         '<p>Following this process helps us avoid delays, maintain accurate reporting, and ensure your request is assigned to the appropriate engineer promptly.</p>',

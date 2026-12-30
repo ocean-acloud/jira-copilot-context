@@ -628,8 +628,20 @@ function nodeToMarkdown(node: Node, isRoot = false): string {
     case 'h6':
       return `\n###### ${inner.trim()}\n\n`;
     case 'strong':
-    case 'b':
-      return inner.trim() ? `**${inner}**` : inner;
+    case 'b': {
+      const trimmedInner = inner.trim();
+      if (!trimmedInner) return inner;
+      if (
+        el.closest('h1,h2,h3,h4,h5,h6,[role="heading"]') ||
+        el.parentElement?.closest('strong,b')
+      ) {
+        return inner;
+      }
+      if (/^\*\*[\s\S]*\*\*$/.test(trimmedInner)) {
+        return inner;
+      }
+      return `**${inner}**`;
+    }
     case 'em':
     case 'i':
       return inner.trim() ? `*${inner}*` : inner;

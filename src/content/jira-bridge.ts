@@ -1275,6 +1275,49 @@ function normalizeCommentsForRecipient(
   return [];
 }
 
+function mergeKnownParticipants(
+  base: JiraUserInfo[],
+  comments: ReplyCommentEntry[],
+  currentUser?: JiraUserInfo,
+  assignee?: JiraUserInfo
+): JiraUserInfo[] {
+  const merged: JiraUserInfo[] = [];
+  const seen = new Set<string>();
+  const keyOf = (u?: JiraUserInfo): string => {
+    if (!u) return '';
+    if (u.accountId) return `id:${u.accountId}`;
+    if (u.emailAddress) return `em:${u.emailAddress.trim().toLowerCase()}`;
+    if (u.displayName) return `nm:${u.displayName.trim().toLowerCase()}`;
+    return '';
+  };
+  const same = (a?: JiraUserInfo, b?: JiraUserInfo): boolean => {
+    if (!a || !b) return false;
+    if (a.accountId && b.accountId) return a.accountId === b.accountId;
+    if (a.emailAddress && b.emailAddress) {
+      return a.emailAddress.trim().toLowerCase() === b.emailAddress.trim().toLowerCase();
+    }
+    return false;
+  };
+  const push = (u?: JiraUserInfo) => {
+    const k = keyOf(u);
+    if (!k || seen.has(k) || !u) return;
+    seen.add(k);
+    merged.push({
+      accountId: u.accountId,
+      displayName: u.displayName,
+      emailAddress: u.emailAddress,
+    });
+  };
+  for (const p of base) push(p);
+  for (const c of comments) {
+    if (!c.author || c.isPublic === false) continue;
+    if (c.author.accountType === 'app') continue;
+    if (same(c.author, currentUser) || same(c.author, assignee)) continue;
+    push(c.author);
+  }
+  return merged;
+}
+
 async function collectTicketContext(lightweight = false): Promise<JiraCollectContextResponse> {
   resetBuffersIfIssueChanged();
 
@@ -1330,13 +1373,19 @@ async function collectTicketContext(lightweight = false): Promise<JiraCollectCon
             emailAddress: restFields?.reporter?.emailAddress ?? jsmReporter?.emailAddress,
           }
         : undefined;
-    const participants = extractParticipantsFromJsm(jsmRequest);
+    const normalizedComments = normalizeCommentsForRecipient(jsmCommentsData, undefined);
+    const participants = mergeKnownParticipants(
+      extractParticipantsFromJsm(jsmRequest),
+      normalizedComments,
+      currentUser,
+      restFields?.assignee
+    );
     const replyRecipient = resolveReplyRecipient({
       reporter,
       participants,
       currentUser,
       assignee: restFields?.assignee,
-      comments: normalizeCommentsForRecipient(jsmCommentsData, undefined),
+      comments: normalizedComments,
     });
 
     return {
@@ -1521,13 +1570,19 @@ async function collectTicketContext(lightweight = false): Promise<JiraCollectCon
         }
       : undefined;
 
-  const participants = extractParticipantsFromJsm(jsmRequest);
+  const normalizedComments = normalizeCommentsForRecipient(fullJsmCommentsData, restComments);
+  const participants = mergeKnownParticipants(
+    extractParticipantsFromJsm(jsmRequest),
+    normalizedComments,
+    currentUser,
+    restFields?.assignee
+  );
   const replyRecipient = resolveReplyRecipient({
     reporter,
     participants,
     currentUser,
     assignee: restFields?.assignee,
-    comments: normalizeCommentsForRecipient(fullJsmCommentsData, restComments),
+    comments: normalizedComments,
   });
 
   const issueSummary = restFields?.summary ?? domFallback.summary;
@@ -1591,19 +1646,61 @@ function findCommentEditor(container: Element): HTMLElement | null {
   return null;
 }
 
-function clearAndFocusEditor(editor: HTMLElement): void {
+async function clearEditorThoroughly(editor: HTMLElement): Promise<void> {
+  editor.click();
   editor.focus();
-  const selection = window.getSelection();
-  if (selection) {
-    const range = document.createRange();
-    range.selectNodeContents(editor);
-    selection.removeAllRanges();
-    selection.addRange(range);
+  selectAllInEditor(editor);
+  try {
+    document.execCommand('selectAll', false);
+    document.execCommand('delete', false);
+  } catch {
+    // ignore
+  }
+  await waitMs(60);
+
+  const hasLeftovers =
+    readEditorUserText(editor).length > 0 ||
+    Boolean(editor.querySelector('[data-mention-id], .mentionView-content-wrap, ul, ol'));
+  if (hasLeftovers) {
+    selectAllInEditor(editor);
+    try {
+      document.execCommand('selectAll', false);
+    } catch {
+      // ignore
+    }
+    editor.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 'Backspace',
+        code: 'Backspace',
+        keyCode: 8,
+        which: 8,
+        bubbles: true,
+        cancelable: true,
+      })
+    );
+    try {
+      editor.dispatchEvent(
+        new InputEvent('beforeinput', {
+          inputType: 'deleteContentBackward',
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+    } catch {
+      // ignore
+    }
     try {
       document.execCommand('delete', false);
     } catch {
       // ignore
     }
+    await waitMs(60);
+  }
+
+  if (readEditorUserText(editor).length > 0) {
+    selectAllInEditor(editor);
+  } else {
+    placeCaretAtStart(editor);
   }
 }
 
@@ -1767,15 +1864,8 @@ async function fillCustomerReply(
       };
     }
 
-    editor.click();
-    editor.focus();
-    // Avoid execCommand('delete') on an empty placeholder editor, which can detach ProseMirror selection
-    if (readEditorUserText(editor).length > 0) {
-      clearAndFocusEditor(editor);
-    } else {
-      placeCaretAtStart(editor);
-    }
-    await waitMs(120);
+    await clearEditorThoroughly(editor);
+    await waitMs(80);
 
     // Attempt 1: direct rich HTML paste
     dispatchRichPaste(editor, payload.html, payload.plainText);
@@ -1855,7 +1945,7 @@ async function fillCustomerReply(
   const mentionLabel = reporter?.displayName || reporter?.emailAddress || 'Customer';
   let mentionInserted = false;
 
-  clearAndFocusEditor(editor);
+  await clearEditorThoroughly(editor);
   await waitMs(80);
 
   if (reporter?.accountId) {
@@ -1874,7 +1964,7 @@ async function fillCustomerReply(
   // 3. Fallback strategy: interactive `@email` picker if ProseMirror stripped the HTML mention span
   const mentionQuery = reporter?.emailAddress || reporter?.displayName || '';
   if (!mentionInserted && mentionQuery) {
-    clearAndFocusEditor(editor);
+    await clearEditorThoroughly(editor);
     await waitMs(80);
 
     try {

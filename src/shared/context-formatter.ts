@@ -512,6 +512,7 @@ export function cleanCopilotResponseText(raw: string): string {
     .replace(/^(?:\s*#{1,6}\s*)?copilot\s+said:?\s*\n*/i, '')
     .replace(/\n(?:\s*#{1,6}\s*)?copilot\s+said:?\s*\n/gi, '\n')
     .replace(/\s*\(\s*opens?\s+in\s+(?:a\s+)?new\s+(?:window|tab)\s*\)/gi, '')
+    .replace(/\*{4}([^*\n]+)\*{4}/g, '**$1**')
     .trim();
 }
 
@@ -1040,7 +1041,8 @@ export function markdownToProseMirrorHtml(markdown: string): string {
     const headingMatch = line.match(/^(#{1,6})\s+(.*)$/);
     if (headingMatch) {
       const level = Math.min(headingMatch[1].length, 4);
-      html.push(`<h${level}>${renderInlineMarkdown(headingMatch[2].trim())}</h${level}>`);
+      const headingText = headingMatch[2].trim().replace(/^\*\*(.+)\*\*$/, '$1');
+      html.push(`<h${level}>${renderInlineMarkdown(headingText)}</h${level}>`);
       i++;
       continue;
     }

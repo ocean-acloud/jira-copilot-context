@@ -11,9 +11,12 @@ import {
 } from '../shared/context-formatter';
 import {
   buildEmailTemplatePrompt,
+  extractRecipientOverride,
   getActiveDynamicFields,
   getEmailTemplate,
   renderEmailTemplate,
+  resolveRequestedRecipientFromPrompt,
+  resolveTargetRecipientFromOverride,
 } from '../shared/email-templates';
 import {
   buildFollowUpPrompt,
@@ -53,6 +56,7 @@ import type {
   JiraCollectMyTicketsResponse,
   JiraFillCustomerReplyResponse,
   JiraTicketContext,
+  JiraUserInfo,
   JobResult,
   LockState,
   LogEntry,
@@ -1717,19 +1721,28 @@ async function handleRunPreset(
 
     if (isEmailTemplate && selectedTemplate && emailContext) {
       const isCustomEmail = selectedTemplate.id === 'custom-email';
+      const candidateRecipients: JiraUserInfo[] = [
+        emailContext.replyRecipient,
+        emailContext.reporter,
+        ...(emailContext.participants ?? []),
+      ].filter((u): u is JiraUserInfo => Boolean(u));
+      const customExtracted = isCustomEmail
+        ? extractRecipientOverride(responseText)
+        : undefined;
       const expectedKeys = isCustomEmail
         ? ['body']
         : getActiveDynamicFields(selectedTemplate.id, {
             includeProbing: message.includeProbing,
           }).map((f) => f.key);
       const dynamicValues = isCustomEmail
-        ? { body: responseText }
+        ? { body: customExtracted?.body ?? responseText }
         : (parseStructuredEmailResponse(responseText, expectedKeys) ?? {});
 
       addLog('sw', 'info', 'EMAIL_TEMPLATE_PARSED', {
         templateId: selectedTemplate.id,
         expectedKeys,
         parsedKeys: Object.keys(dynamicValues),
+        recipientOverride: customExtracted?.recipientQuery,
         rawResponsePreview: responseText.slice(0, 260),
       });
 
@@ -1746,7 +1759,18 @@ async function handleRunPreset(
         return rawUrl || undefined;
       })();
 
-      const recipient = emailContext.replyRecipient ?? emailContext.reporter;
+      const recipient = isCustomEmail
+        ? (resolveTargetRecipientFromOverride(
+            customExtracted?.recipientQuery,
+            candidateRecipients
+          ) ??
+            resolveRequestedRecipientFromPrompt(
+              message.customQuestion,
+              candidateRecipients
+            ) ??
+            emailContext.replyRecipient ??
+            emailContext.reporter)
+        : (emailContext.replyRecipient ?? emailContext.reporter);
       const rendered = renderEmailTemplate(
         selectedTemplate.id,
         {
