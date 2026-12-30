@@ -17,9 +17,10 @@ const SAMPLE_VARS = {
 };
 
 describe('EMAIL_TEMPLATES', () => {
-  it('defines all 7 unique templates with exact AI vs Instant flags', () => {
+  it('defines all 8 unique templates with exact AI vs Instant flags', () => {
     expect(EMAIL_TEMPLATES.map((t) => t.id)).toEqual([
       'first-response',
+      'acknowledgement-routing',
       'status-follow-up',
       'first-follow-up',
       'second-follow-up',
@@ -29,6 +30,7 @@ describe('EMAIL_TEMPLATES', () => {
     ]);
 
     expect(getEmailTemplate('first-response').requiresCopilot).toBe(true);
+    expect(getEmailTemplate('acknowledgement-routing').requiresCopilot).toBe(true);
     expect(getEmailTemplate('status-follow-up').requiresCopilot).toBe(true);
     expect(getEmailTemplate('third-follow-up').requiresCopilot).toBe(true);
     expect(getEmailTemplate('cx-confirmed-closure').requiresCopilot).toBe(true);
@@ -127,6 +129,16 @@ describe('EMAIL_TEMPLATES', () => {
     expect(defaultRendered.markdown).toContain('User sees Error 67.');
     expect(defaultRendered.markdown).not.toContain('Could you please share any additional details');
     expect(defaultRendered.html).not.toContain('Could you please share any additional details');
+
+    const routing = renderEmailTemplate('acknowledgement-routing', SAMPLE_VARS, {
+      requestSummary: 'You need assistance resetting MFA for your Microsoft 365 account.',
+    });
+    expect(routing.markdown).toContain('@Alice Tan');
+    expect(routing.markdown).toContain('**aCloud Support**');
+    expect(routing.markdown).toContain('resetting MFA for your Microsoft 365 account');
+    expect(routing.markdown.toLowerCase()).toContain('routed to the next available engineer');
+    expect(routing.html).toContain('<strong>aCloud Support</strong>');
+    expect(routing.markdown.toLowerCase()).not.toContain('best regards');
 
     const statusUpdate = renderEmailTemplate('status-follow-up', SAMPLE_VARS, {
       currentStatus: 'We reproduced the VPN timeout and escalated to the firewall team.',

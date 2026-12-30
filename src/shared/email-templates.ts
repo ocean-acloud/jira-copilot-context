@@ -60,6 +60,23 @@ export const EMAIL_TEMPLATES: EmailTemplateDefinition[] = [
     ],
   },
   {
+    id: 'acknowledgement-routing',
+    name: 'Acknowledgement & Routing',
+    description:
+      'Professional acknowledgement confirming receipt and context of the request while routing to an available engineer.',
+    requiresCopilot: true,
+    hasCustomerMention: true,
+    greetingPrefix: 'Hello ',
+    dynamicFields: [
+      {
+        key: 'requestSummary',
+        label: 'Summary of what the customer wants',
+        instruction:
+          'Write 1-2 concise, neutral sentences summarizing what the customer is requesting or experiencing based on the ticket description, comments, HTTP data, and all attached images.',
+      },
+    ],
+  },
+  {
     id: 'status-follow-up',
     name: 'Current Status Follow Up',
     description:
@@ -356,6 +373,42 @@ export function renderEmailTemplate(
         'We are working on your request and will get back to you with an update soon.',
         'Please feel free to reach out if you have any queries or concerns.',
         'Looking forward to hearing from you.',
+      ].join('\n\n');
+
+      return wrapWithGreeting('Hello ', bodyMd, bodyHtml, bodyPlain);
+    }
+
+    case 'acknowledgement-routing': {
+      const requestSummary = cleanVal(
+        dynamicValues?.requestSummary,
+        `We have received your request regarding "${summary}".`
+      );
+
+      const bodyMd = [
+        'Greetings from **aCloud Support**!',
+        'Thank you for reaching out. We have received your support request regarding:',
+        requestSummary,
+        'Your ticket is currently being routed to the next available engineer who will assist you further. We kindly appreciate your patience and will get back to you with an update as soon as possible.',
+        'In the meantime, please feel free to reply to this email if you have any additional details, screenshots, or updates to share.',
+        'Thank you for your understanding and patience.',
+      ].join('\n\n');
+
+      const bodyHtml = [
+        '<p>Greetings from <strong>aCloud Support</strong>!</p>',
+        '<p>Thank you for reaching out. We have received your support request regarding:</p>',
+        formatTextBlockToHtml(requestSummary),
+        '<p>Your ticket is currently being routed to the next available engineer who will assist you further. We kindly appreciate your patience and will get back to you with an update as soon as possible.</p>',
+        '<p>In the meantime, please feel free to reply to this email if you have any additional details, screenshots, or updates to share.</p>',
+        '<p>Thank you for your understanding and patience.</p>',
+      ].join('');
+
+      const bodyPlain = [
+        'Greetings from aCloud Support!',
+        'Thank you for reaching out. We have received your support request regarding:',
+        requestSummary,
+        'Your ticket is currently being routed to the next available engineer who will assist you further. We kindly appreciate your patience and will get back to you with an update as soon as possible.',
+        'In the meantime, please feel free to reply to this email if you have any additional details, screenshots, or updates to share.',
+        'Thank you for your understanding and patience.',
       ].join('\n\n');
 
       return wrapWithGreeting('Hello ', bodyMd, bodyHtml, bodyPlain);

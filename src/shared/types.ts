@@ -27,6 +27,7 @@ export type PresetId =
 
 export type EmailTemplateId =
   | 'first-response'
+  | 'acknowledgement-routing'
   | 'status-follow-up'
   | 'first-follow-up'
   | 'second-follow-up'
