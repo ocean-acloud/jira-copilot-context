@@ -32,11 +32,11 @@ describe('EMAIL_TEMPLATES', () => {
 
     expect(getEmailTemplate('first-response').requiresCopilot).toBe(true);
     expect(getEmailTemplate('acknowledgement-routing').requiresCopilot).toBe(true);
+    expect(getEmailTemplate('one-it-routing-nssg-itops').requiresCopilot).toBe(true);
     expect(getEmailTemplate('status-follow-up').requiresCopilot).toBe(true);
     expect(getEmailTemplate('third-follow-up').requiresCopilot).toBe(true);
     expect(getEmailTemplate('cx-confirmed-closure').requiresCopilot).toBe(true);
 
-    expect(getEmailTemplate('one-it-routing-nssg-itops').requiresCopilot).toBe(false);
     expect(getEmailTemplate('first-follow-up').requiresCopilot).toBe(false);
     expect(getEmailTemplate('second-follow-up').requiresCopilot).toBe(false);
     expect(getEmailTemplate('wrong-ticket-reopen').requiresCopilot).toBe(false);
@@ -142,10 +142,14 @@ describe('EMAIL_TEMPLATES', () => {
     expect(routing.html).toContain('<strong>aCloud Support</strong>');
     expect(routing.markdown.toLowerCase()).not.toContain('best regards');
 
-    const oneItRouting = renderEmailTemplate('one-it-routing-nssg-itops', SAMPLE_VARS);
+    const oneItRouting = renderEmailTemplate('one-it-routing-nssg-itops', SAMPLE_VARS, {
+      requestSummary: 'You requested firewall access to the staging server.',
+    });
     expect(oneItRouting.markdown).toContain('@Alice Tan');
     expect(oneItRouting.markdown).toContain('**One IT Helpdesk**');
+    expect(oneItRouting.markdown).toContain('firewall access to the staging server');
     expect(oneItRouting.markdown).toContain('**NSSG / IT Ops team**');
+    expect(oneItRouting.html).toContain('firewall access to the staging server');
     expect(oneItRouting.html).toContain('<strong>NSSG / IT Ops team</strong>');
     expect(oneItRouting.markdown.toLowerCase()).not.toContain('best regards');
 
