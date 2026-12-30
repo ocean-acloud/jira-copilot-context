@@ -1534,7 +1534,7 @@ async function handleRunPreset(
       });
       if (fullText.length > INLINE_CONTEXT_LIMIT) {
         return {
-          filename: `jira-context-${ctx.issueKey ?? 'ticket'}.txt`,
+          filename: `jira-context-${ctx.issueKey ?? 'ticket'}-${Date.now().toString(36).slice(-4)}.txt`,
           content: fullText,
           mimeType: 'text/plain',
         };

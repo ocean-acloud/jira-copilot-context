@@ -320,13 +320,54 @@ async function attachFilesViaPasteOrDrop(
   return attached;
 }
 
+function makeUniqueFilename(name: string, suffix: string): string {
+  const dot = name.lastIndexOf('.');
+  if (dot > 0 && dot < name.length - 1) {
+    return `${name.slice(0, dot)}-${suffix}${name.slice(dot)}`;
+  }
+  return `${name}-${suffix}`;
+}
+
+function dismissFileConflictDialogIfPresent(): boolean {
+  const applyBtns = querySelectorAllDeepUnion([
+    'button[data-telemetry-id="FileConflictDialog.Apply"]',
+  ]).filter((el): el is HTMLElement => el instanceof HTMLElement && isElementVisible(el));
+  if (applyBtns.length === 0) return false;
+
+  const applyBtn = applyBtns[0];
+  const dialog = applyBtn.closest('[role="dialog"]') ?? document.body;
+
+  const replaceRadio = dialog.querySelector(
+    'input[type="radio"][value="replace"]'
+  ) as HTMLInputElement | null;
+  if (replaceRadio && !replaceRadio.checked) {
+    triggerButtonClick(replaceRadio);
+  }
+
+  const alwaysCheckbox = dialog.querySelector(
+    'input[data-telemetry-id="FileConflictDialog.AlwaysDoThis"]'
+  ) as HTMLInputElement | null;
+  if (alwaysCheckbox && !alwaysCheckbox.checked) {
+    triggerButtonClick(alwaysCheckbox);
+  }
+
+  triggerButtonClick(applyBtn);
+  return true;
+}
+
 async function attachAllFiles(
   images: TicketImagePayload[],
   contextFile: ContextFileAttachment | undefined,
   composer: HTMLElement,
   signal: AbortSignal
 ): Promise<{ imagesAttached: number; contextFileAttached: boolean }> {
-  const imageFiles = images.map(dataUrlToFile);
+  const batchTag = Date.now().toString(36).slice(-4);
+  const imageFiles = images.map((img, idx) =>
+    dataUrlToFile({
+      ...img,
+      filename: makeUniqueFilename(img.filename, `${batchTag}-${idx}`),
+    })
+  );
   const ctxFileObj = contextFile ? contextFileToFile(contextFile) : null;
 
   if (imageFiles.length === 0 && !ctxFileObj) {
@@ -376,6 +417,10 @@ async function attachAllFiles(
   await sleep(900, signal);
   while (Date.now() < settleDeadline) {
     if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+    if (dismissFileConflictDialogIfPresent()) {
+      await sleep(350, signal);
+      continue;
+    }
     if (!isUploadingInProgress()) {
       break;
     }
@@ -1379,6 +1424,11 @@ function handlePoll(jobId: string): CopilotPollResponse {
         ''
       ).trim().length
     : 0;
+
+  const dismissedConflict = dismissFileConflictDialogIfPresent();
+  if (dismissedConflict && activePollState.composer && composerRemainingLen > 0) {
+    activePollState.retriedSubmit = false;
+  }
 
   // Retry Send/Enter once if the text is still sitting unsent in the composer after 2s
   if (
