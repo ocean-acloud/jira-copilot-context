@@ -511,6 +511,7 @@ export function cleanCopilotResponseText(raw: string): string {
     .replace(/\r\n/g, '\n')
     .replace(/^(?:\s*#{1,6}\s*)?copilot\s+said:?\s*\n*/i, '')
     .replace(/\n(?:\s*#{1,6}\s*)?copilot\s+said:?\s*\n/gi, '\n')
+    .replace(/\s*\(\s*opens?\s+in\s+(?:a\s+)?new\s+(?:window|tab)\s*\)/gi, '')
     .trim();
 }
 

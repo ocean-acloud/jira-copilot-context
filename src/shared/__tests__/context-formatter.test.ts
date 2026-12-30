@@ -643,4 +643,20 @@ describe('markdownToProseMirrorHtml & buildInternalNotePrompt', () => {
     expect(output).toContain('Status Step 0 -> Step 1');
     expect(output).toContain('Status Step 11 -> Step 12');
   });
+
+  it('strips accessibility (opens in new window/tab) suffixes from Copilot responses', () => {
+    const raw = [
+      'Lee Shi Min (shimin@kdf.org.sg(opens in new window))',
+      'Fajardo Paul John (paul@kdf.org.sg (opens in a new window))',
+      'Help link (opens in new tab)',
+    ].join('\n');
+    const cleaned = cleanCopilotResponseText(raw);
+    expect(cleaned).toBe(
+      [
+        'Lee Shi Min (shimin@kdf.org.sg)',
+        'Fajardo Paul John (paul@kdf.org.sg)',
+        'Help link',
+      ].join('\n')
+    );
+  });
 });
