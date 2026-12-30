@@ -328,6 +328,7 @@ export interface CopilotPollDiagnostics {
   matchedStopMeta?: string | null;
   matchedMessageSelector?: string | null;
   visibleButtonLabels?: string[];
+  feedbackButtonLabels?: string[];
   composerRemainingLen?: number;
 }
 

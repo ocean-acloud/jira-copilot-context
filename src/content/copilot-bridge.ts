@@ -653,6 +653,7 @@ function normalizeCompare(text: string): string {
 function readAssistantMessagesWithMeta(submittedPrompt?: string): {
   texts: string[];
   matchedSelector: string | null;
+  latestNode: Element | null;
 } {
   const roots = collectRoots(document);
   const normPrompt = submittedPrompt ? normalizeCompare(submittedPrompt) : '';
@@ -691,13 +692,15 @@ function readAssistantMessagesWithMeta(submittedPrompt?: string): {
   );
 
   const texts: string[] = [];
+  let latestNode: Element | null = null;
   for (const node of topLevelNodes) {
     const trimmed = domToMarkdown(node);
     if (!trimmed) continue;
     if (normPrompt && normalizeCompare(trimmed) === normPrompt) continue;
     texts.push(trimmed);
+    latestNode = node;
   }
-  return { texts, matchedSelector };
+  return { texts, matchedSelector, latestNode };
 }
 
 function readAssistantMessages(submittedPrompt?: string): string[] {
@@ -1130,27 +1133,56 @@ async function deleteCurrentChat(signal?: AbortSignal): Promise<{
 const FEEDBACK_ACTION_SELECTORS = [
   'button[data-testid="CopyButtonTestId"]',
   'button[aria-label="Copy Response" i]',
+  'button[aria-label="I like something" i]',
+  'button[aria-label="I don\'t like something" i]',
   'button[aria-label*="Good response" i]',
   'button[aria-label*="Bad response" i]',
   'button[aria-label*="Thumbs up" i]',
   'button[aria-label*="Thumbs down" i]',
-  'button[aria-label*="Like" i]',
-  'button[aria-label*="Dislike" i]',
-  'button[title*="Good response" i]',
-  'button[title*="Thumbs up" i]',
-  'button[title*="Like" i]',
   'button[data-testid*="thumbs-up" i]',
   'button[data-testid*="thumbs-down" i]',
-  'button[data-testid*="feedback" i]',
 ];
 
-function countVisibleFeedbackButtons(): number {
-  const buttons = querySelectorAllDeep(FEEDBACK_ACTION_SELECTORS);
+function countVisibleFeedbackButtons(): { count: number; labels: string[] } {
+  const buttons = querySelectorAllDeepUnion(FEEDBACK_ACTION_SELECTORS);
   let count = 0;
+  const labels: string[] = [];
   for (const btn of buttons) {
-    if (isElementVisible(btn)) count++;
+    if (!isElementVisible(btn)) continue;
+    count++;
+    if (labels.length < 4) {
+      labels.push(describeElement(btn));
+    }
   }
-  return count;
+  return { count, labels };
+}
+
+function hasVisibleFeedbackInContainer(root: Element | null): boolean {
+  if (!root) return false;
+  const joined = FEEDBACK_ACTION_SELECTORS.join(', ');
+  const roots = collectRoots(root);
+  for (const r of roots) {
+    let matches: NodeListOf<Element>;
+    try {
+      matches = r.querySelectorAll(joined);
+    } catch {
+      continue;
+    }
+    for (const el of matches) {
+      if (isElementVisible(el)) return true;
+    }
+  }
+  return false;
+}
+
+function latestTurnHasCompletionBar(latestNode: Element | null): boolean {
+  if (!latestNode) return false;
+  const turnRoot =
+    latestNode.closest('[role="article"]') ?? latestNode.parentElement ?? latestNode;
+  return (
+    hasVisibleFeedbackInContainer(turnRoot) ||
+    hasVisibleFeedbackInContainer(turnRoot.nextElementSibling)
+  );
 }
 
 interface ActivePollState {
@@ -1199,7 +1231,7 @@ async function handleSubmit(
     const baseline = readAssistantMessages(prompt);
     const baselineCount = baseline.length;
     const baselineLastText = baselineCount > 0 ? baseline[baselineCount - 1] : '';
-    const baselineFeedbackCount = countVisibleFeedbackButtons();
+    const baselineFeedbackCount = countVisibleFeedbackButtons().count;
 
     // Always attach ALL captured ticket images (+ full context .txt file when oversized)
     const { imagesAttached, contextFileAttached } = await attachAllFiles(
@@ -1283,8 +1315,11 @@ function handlePoll(jobId: string): CopilotPollResponse {
     (latestText.length > 0 && latestText !== activePollState.baselineLastText);
   const streamDebug = getStreamingDebug();
   const streaming = streamDebug.streaming;
-  const feedbackCount = countVisibleFeedbackButtons();
-  const hasCompletionBar = feedbackCount > activePollState.baselineFeedbackCount;
+  const feedback = countVisibleFeedbackButtons();
+  const feedbackCount = feedback.count;
+  const turnHasBar = latestTurnHasCompletionBar(msgResult.latestNode);
+  const hasCompletionBar =
+    feedbackCount > activePollState.baselineFeedbackCount && turnHasBar;
   const composerRemainingLen = activePollState.composer
     ? (
         activePollState.composer.innerText ||
@@ -1321,6 +1356,7 @@ function handlePoll(jobId: string): CopilotPollResponse {
       matchedStopMeta: streamDebug.matchedStopMeta,
       matchedMessageSelector: msgResult.matchedSelector,
       visibleButtonLabels: !hasCompletionBar ? collectVisibleButtonLabels() : undefined,
+      feedbackButtonLabels: feedback.labels,
       composerRemainingLen,
     },
   };
